@@ -14,18 +14,11 @@ export type AuthErrors = {
 	invalid: () => Error;
 };
 
-// Validates the Bearer scheme and strips it — `headers.authorization` in a
-// resolve is already the raw token.
-const token = t.pipe(
-	t.string(),
-	t.startsWith('Bearer '),
-	t.transform((v: string) => v.slice(7)),
-);
+// The header is declared (so it shows in the OpenAPI docs) but not validated
+// here: a missing or malformed token is an auth failure (401 through
+// `errors`), not a 422 validation error. `verifier.bearer` parses the scheme.
 export const schema$auth = {
-	/** Required. */
-	bearer: t.object({ authorization: token }),
-	/** Optional — absent is fine, but a present value must carry the Bearer scheme. */
-	soft: t.object({ authorization: t.optional(token) }),
+	header: t.object({ authorization: t.optional(t.string()) }),
 };
 
 /**
@@ -49,16 +42,18 @@ export function auth<P extends { sub: string }>(
 	};
 
 	const soft = new Elysia({ name: 'auth-guard-soft' })
-		.guard({ as: 'scoped', headers: schema$auth.soft })
+		.guard({ as: 'scoped', headers: schema$auth.header })
 		.resolve({ as: 'scoped' }, async ({ headers }) => {
-			const result = await verifier.verify({ token: headers.authorization });
+			const token = verifier.bearer(headers.authorization);
+			const result = await verifier.verify({ token });
 			return { user: result.ok ? bind(result.data as P) : undefined };
 		});
 
 	const base = new Elysia({ name: 'auth-guard-base' })
-		.guard({ as: 'scoped', headers: schema$auth.bearer })
+		.guard({ as: 'scoped', headers: schema$auth.header })
 		.resolve({ as: 'scoped' }, async ({ headers }) => {
-			const result = await verifier.verify({ token: headers.authorization });
+			const token = verifier.bearer(headers.authorization);
+			const result = await verifier.verify({ token });
 			return { user: result.ok ? bind(result.data as P) : fail(result.error) };
 		});
 
@@ -66,14 +61,14 @@ export function auth<P extends { sub: string }>(
 	// `strict` without one is a setup error, caught at startup.
 	const strict = verifier.strict
 		? new Elysia({ name: 'auth-guard-strict' })
-				.guard({ as: 'scoped', headers: schema$auth.bearer })
+				.guard({ as: 'scoped', headers: schema$auth.header })
 				.resolve(
 					{ as: 'scoped' },
 					// ctx.user is set by `base` upstream; its type isn't threaded here
 					async (ctx: any) => {
 						const result = await verifier.verify({
 							user: ctx.user,
-							token: ctx.headers?.authorization,
+							token: verifier.bearer(ctx.headers?.authorization),
 							strict: true,
 						});
 						return {

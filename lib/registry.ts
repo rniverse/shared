@@ -152,13 +152,15 @@ export function createRegistry(config: {
 		const required = configurations.filter((c) => c.required);
 		const optional = configurations.filter((c) => !c.required);
 
-		await Promise.all(required.map((c) => c.connector.connect())).catch(
-			(err) => {
-				log.error(err, 'Error initializing required connections');
-				state = CONNECTION_STATUS.ERROR;
-				process.exit(1);
-			},
-		);
+		// A library never exits the process: the failure is thrown, and the
+		// caller (`boot`'s shutdown path) decides to exit after logs flush.
+		try {
+			await Promise.all(required.map((c) => c.connector.connect()));
+		} catch (err) {
+			log.error(err, 'Error initializing required connections');
+			state = CONNECTION_STATUS.ERROR;
+			throw err;
+		}
 		// Best-effort — an optional connector unreachable at startup doesn't
 		// take the process down, only its own health entry reports it.
 		// Not awaited: an optional connection never holds up boot.
@@ -189,13 +191,23 @@ export function createRegistry(config: {
 		// Readiness answers 503 from here on, so a load balancer stops routing
 		// before the connections go.
 		state = CONNECTION_STATUS.CLOSING;
-		await Promise.all(configurations.map((c) => c.connector.close())).catch(
-			(err) => {
-				log.error(err, 'Error closing connections');
-				state = CONNECTION_STATUS.ERROR;
-				process.exit(1);
-			},
+		// Every connection gets its close, even when another one fails.
+		const results = await Promise.allSettled(
+			configurations.map((c) => c.connector.close()),
 		);
+		const failed = results.flatMap((result, i) =>
+			result.status === 'rejected'
+				? [{ name: configurations[i]?.name, reason: result.reason }]
+				: [],
+		);
+		if (failed.length) {
+			log.error(failed, 'Error closing connections');
+			state = CONNECTION_STATUS.ERROR;
+			throw new AggregateError(
+				failed.map((f) => f.reason),
+				`Failed to close: ${failed.map((f) => f.name).join(', ')}`,
+			);
+		}
 		state = CONNECTION_STATUS.CLOSED;
 	};
 

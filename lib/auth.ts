@@ -24,17 +24,36 @@ export type AuthOptions<P> = {
 	source: KeySource;
 	/** Expected `iss`. */
 	issuer: string;
+	/**
+	 * Expected `aud`. Set it once the issuer stamps an audience per service:
+	 * without it, a token minted for any service of the same issuer passes.
+	 */
+	audience?: string | string[];
 	/** Strict verification only: resolve `true` when the token is blocked. */
 	check?: (payload: P) => Promise<boolean>;
 };
 
 const ALGORITHMS = ['RS256'];
 
+/**
+ * jose checks `exp` only when the token has one; a token without it would
+ * never expire. Require it, and `sub`, which every caller reads.
+ */
+const REQUIRED_CLAIMS = ['exp', 'sub'];
+
+/** RFC 7235: the auth scheme is case-insensitive. */
+const BEARER = /^bearer\s+(\S+)\s*$/i;
+
 export function createAuth<P extends { sub: string }>(options: AuthOptions<P>) {
-	const { source, issuer, check } = options;
+	const { source, issuer, audience, check } = options;
 
 	// `algorithms` is pinned so a tampered header can't switch to a weaker alg.
-	const rules = { algorithms: ALGORITHMS, issuer };
+	const rules = {
+		algorithms: ALGORITHMS,
+		issuer,
+		audience,
+		requiredClaims: REQUIRED_CLAIMS,
+	};
 	const decode: (token: string) => Promise<{ payload: P }> = (() => {
 		if ('key' in source) {
 			const key = lazy(() => jose.importSPKI(source.key, 'RS256'));
@@ -49,10 +68,9 @@ export function createAuth<P extends { sub: string }>(options: AuthOptions<P>) {
 		/** Whether strict verification is possible (a `check` was given). */
 		strict: Boolean(check),
 
-		/** `'Bearer x'` → `'x'`; anything else → `undefined`. */
+		/** `'Bearer x'` (any case) → `'x'`; anything else → `undefined`. */
 		bearer(header?: string | null): string | undefined {
-			if (!header?.startsWith('Bearer ')) return undefined;
-			return header.slice(7) || undefined;
+			return header?.match(BEARER)?.[1];
 		},
 
 		/**

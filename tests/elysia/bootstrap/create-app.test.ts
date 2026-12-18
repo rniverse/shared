@@ -101,6 +101,18 @@ describe('createApp', () => {
 		);
 	});
 
+	test('a malformed JSON body is VALIDATION_FAILED, not a 500', async () => {
+		const app = createApp({ api: buildApi(), errors });
+		const response = await app.handle(
+			new Request('http://localhost/validated', {
+				method: 'POST',
+				headers: { 'content-type': 'application/json' },
+				body: '{not json',
+			}),
+		);
+		expect(response.status).toBe(errors.VALIDATION_FAILED.status);
+	});
+
 	test('a request body validation failure is mapped to VALIDATION_FAILED', async () => {
 		const app = createApp({ api: buildApi(), errors });
 		const response = await app.handle(

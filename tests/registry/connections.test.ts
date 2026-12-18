@@ -54,7 +54,7 @@ describe('createRegistry — connections', () => {
 		expect(registry.connections().status()).toBe(CONNECTION_STATUS.READY);
 	});
 
-	test('a required connector that fails to connect exits the process', async () => {
+	test('a required connector that fails to connect rejects init()', async () => {
 		const exit = spyOn(process, 'exit').mockImplementation((() => {}) as any);
 		const bad = fakeConnector('bad', { failConnect: true });
 		const registry = createRegistry({
@@ -62,14 +62,10 @@ describe('createRegistry — connections', () => {
 			connections: [{ name: 'bad', connector: bad, required: true }],
 		});
 
-		await registry.connections().init();
-
-		expect(exit).toHaveBeenCalledWith(1);
-		// `process.exit(1)` is mocked here so the real process wouldn't actually
-		// die — `init()` keeps running past it (in production this never
-		// matters, the process is already gone) and unconditionally sets READY
-		// at the end, which is why this asserts `exit` rather than the terminal
-		// `status()`.
+		await expect(registry.connections().init()).rejects.toThrow();
+		// The library leaves exiting to the caller, and never reports READY.
+		expect(exit).not.toHaveBeenCalled();
+		expect(registry.connections().status()).toBe(CONNECTION_STATUS.ERROR);
 	});
 
 	test('an optional connector that fails to connect does not exit, but reports unhealthy', async () => {
@@ -180,21 +176,31 @@ describe('createRegistry — connections', () => {
 		expect((await two.health()).ok).toBe(false);
 	});
 
-	test('close() exits the process if a connector fails to close', async () => {
+	test('close() closes every connector even when one fails, then rejects', async () => {
 		const exit = spyOn(process, 'exit').mockImplementation((() => {}) as any);
 		const broken = fakeConnector('broken');
 		broken.close = async () => {
 			throw new Error('close failed');
 		};
+		let closedOther = false;
+		const other = fakeConnector('other');
+		other.close = async () => {
+			closedOther = true;
+		};
 		const registry = createRegistry({
 			name: 'test',
-			connections: [{ name: 'broken', connector: broken, required: true }],
+			connections: [
+				{ name: 'broken', connector: broken, required: true },
+				{ name: 'other', connector: other, required: true },
+			],
 		});
 		await registry.connections().init();
 
-		await registry.connections().close();
+		await expect(registry.connections().close()).rejects.toThrow('broken');
 
-		expect(exit).toHaveBeenCalledWith(1);
+		expect(closedOther).toBe(true);
+		expect(exit).not.toHaveBeenCalled();
+		expect(registry.connections().status()).toBe(CONNECTION_STATUS.ERROR);
 	});
 
 	test('two createRegistry() calls have fully independent state (multi-DB scenario)', async () => {
@@ -212,7 +218,7 @@ describe('createRegistry — connections', () => {
 		});
 
 		await registryA.connections().init();
-		await registryB.connections().init();
+		await expect(registryB.connections().init()).rejects.toThrow();
 		const reportA = (await registryA.health.details()).body;
 
 		// registryA's connector never failed — its READY + healthy report is
@@ -220,8 +226,8 @@ describe('createRegistry — connections', () => {
 		// between two createRegistry() calls (§3 of spec.md).
 		expect(reportA.status).toBe('pass');
 		expect(registryA.connections().status()).toBe(CONNECTION_STATUS.READY);
-		expect(exit).toHaveBeenCalledTimes(1);
-		expect(exit).toHaveBeenCalledWith(1);
+		expect(registryB.connections().status()).toBe(CONNECTION_STATUS.ERROR);
+		expect(exit).not.toHaveBeenCalled();
 	});
 });
 

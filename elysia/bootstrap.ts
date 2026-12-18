@@ -46,49 +46,15 @@ export function createApp(options: CreateAppOptions) {
 		.use(logger())
 		.error({ AppError })
 		.onError(({ error, code, set }) => {
-			if (code !== 'VALIDATION') {
-				log.error(error, 'Error occured during request processing');
-			} else {
-				log.error(
-					(error as any).all?.map((e: any) => e.message),
-					'Error occured during request processing',
-				);
-			}
-			if (error instanceof AppError) {
-				set.status = error.status_code;
-				return {
-					ok: false,
-					error: { code: error.code, message: error.message },
-				};
-			}
-			if (code === 'VALIDATION') {
-				set.status = errors.VALIDATION_FAILED.status;
-				return {
-					ok: false,
-					error: {
-						code: errors.VALIDATION_FAILED.code,
-						message: errors.VALIDATION_FAILED.message,
-					},
-				};
-			}
-			if (code === 'NOT_FOUND') {
-				set.status = errors.NOT_FOUND.status;
-				return {
-					ok: false,
-					error: {
-						code: errors.NOT_FOUND.code,
-						message: errors.NOT_FOUND.message,
-					},
-				};
-			}
-			log.error(error, 'Unhandled error');
-			set.status = errors.INTERNAL_ERROR.status;
+			const spec = __classify(error, code, errors);
+			set.status = spec.status;
+			// One log line per failure: a client mistake (4xx) is a warning, our
+			// own failure (5xx) an error with the full stack.
+			if (spec.status >= 500) log.error(error, 'request failed');
+			else log.warn(__detail(error, code), 'request rejected');
 			return {
 				ok: false,
-				error: {
-					code: errors.INTERNAL_ERROR.code,
-					message: errors.INTERNAL_ERROR.message,
-				},
+				error: { code: spec.code, message: spec.message },
 			};
 		})
 		.use(
@@ -129,10 +95,17 @@ export function listen(
 export type RegisterShutdownOptions = {
 	/** Called once per real shutdown — close connections, flush, etc. */
 	onShutdown: (signal: string) => Promise<void>;
+	/**
+	 * Give up and exit(1) if `onShutdown` hasn't settled after this many ms,
+	 * so a hung close can't keep a stopping pod alive. Default 15s.
+	 */
+	timeoutMs?: number;
 };
 
+const SHUTDOWN_TIMEOUT_MS = 15_000;
+
 export function registerShutdown(options: RegisterShutdownOptions) {
-	const { onShutdown } = options;
+	const { onShutdown, timeoutMs = SHUTDOWN_TIMEOUT_MS } = options;
 
 	// Both listeners below can legitimately fire more than once for one real
 	// shutdown (e.g. a shell wrapping `bun run` can double-forward a signal)
@@ -144,6 +117,11 @@ export function registerShutdown(options: RegisterShutdownOptions) {
 		if (isShuttingDown) return;
 		isShuttingDown = true;
 		log.info(`Received ${signal}, starting clean shutdown...`);
+		const deadline = setTimeout(() => {
+			log.error(`Shutdown did not finish within ${timeoutMs}ms, exiting`);
+			process.exit(1);
+		}, timeoutMs);
+		deadline.unref();
 		try {
 			await onShutdown(signal);
 			log.info('Clean shutdown completed successfully');
@@ -190,4 +168,35 @@ export function boot<App extends { handle: unknown }>(
 	runWithContext(async () => init().then((app) => listen(app, serverConfig)), {
 		requestId: 'SERVER_LOG',
 	}).catch(unknownErrorListener);
+}
+
+type ErrorBody = { status: number; code: string; message: string };
+
+/**
+ * Map a thrown error to the response it gets. A malformed body (`PARSE`) is
+ * the client's mistake like any other invalid input, so it shares
+ * VALIDATION_FAILED instead of falling through to a 500.
+ */
+function __classify(
+	error: unknown,
+	code: unknown,
+	errors: CreateAppOptions['errors'],
+): ErrorBody {
+	if (error instanceof errors.AppError) {
+		return {
+			status: error.status_code,
+			code: error.code,
+			message: error.message,
+		};
+	}
+	if (code === 'VALIDATION' || code === 'PARSE')
+		return errors.VALIDATION_FAILED;
+	if (code === 'NOT_FOUND') return errors.NOT_FOUND;
+	return errors.INTERNAL_ERROR;
+}
+
+/** What to log for a rejected request: the validation messages when there are some. */
+function __detail(error: unknown, code: unknown): unknown {
+	if (code !== 'VALIDATION') return error;
+	return (error as { all?: { message: string }[] }).all?.map((e) => e.message);
 }

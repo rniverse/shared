@@ -233,7 +233,8 @@ describe('elysia — auth guards', () => {
 
 	test('base: no token is unauthorized, a bad one invalid, a good one passes', async () => {
 		const { app: a } = app();
-		expect((await a.handle(new Request('http://local/base'))).status).toBe(422); // header schema
+		// No token is an auth failure, not a validation error.
+		expect((await a.handle(new Request('http://local/base'))).status).toBe(401);
 		expect((await call(a, '/base', 'garbage')).status).toBe(403);
 		const res = await call(a, '/base', await sign(user));
 		expect(res.status).toBe(200);
@@ -254,5 +255,48 @@ describe('elysia — auth guards', () => {
 	test('strict without a check throws at setup', () => {
 		const { guard } = app();
 		expect(() => guard.strict).toThrow('needs a verifier with `check`');
+	});
+});
+
+describe('lib/auth — review fixes', () => {
+	test('bearer scheme is case-insensitive', () => {
+		const { bearer } = createAuth<Payload>({
+			source: { key: 'unused' },
+			issuer: 'x',
+		});
+		expect(bearer('bearer abc')).toBe('abc');
+		expect(bearer('BEARER  abc')).toBe('abc');
+	});
+});
+
+describe('lib/auth — required claims and audience (review fixes)', () => {
+	test('a token without exp is invalid', async () => {
+		const v = createAuth<Payload>({
+			source: { key: publicPEM },
+			issuer: ISSUER,
+		});
+		const noExp = await new jose.SignJWT(user)
+			.setProtectedHeader({ alg: 'RS256', kid: 'key-1' })
+			.setIssuer(ISSUER)
+			.sign(privateKey);
+		expect(await v.verify({ token: noExp })).toEqual({
+			ok: false,
+			error: 'invalid',
+		});
+	});
+
+	test('with an audience set, a token for another service is invalid', async () => {
+		const v = createAuth<Payload>({
+			source: { key: publicPEM },
+			issuer: ISSUER,
+			audience: 'notify',
+		});
+		const forAham = await new jose.SignJWT(user)
+			.setProtectedHeader({ alg: 'RS256', kid: 'key-1' })
+			.setIssuer(ISSUER)
+			.setAudience('aham')
+			.setExpirationTime('5m')
+			.sign(privateKey);
+		expect((await v.verify({ token: forAham })).ok).toBe(false);
 	});
 });
