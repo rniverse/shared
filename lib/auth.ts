@@ -1,4 +1,4 @@
-import { jose } from '@rniverse/utils';
+import { jose } from '@rniverse/utils/jose';
 import { lazy } from '@rniverse/utils/lazy';
 import type { Result } from '@rniverse/utils/result';
 

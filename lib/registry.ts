@@ -1,4 +1,4 @@
-import { log } from '@rniverse/utils';
+import { log } from '@rniverse/utils/logger';
 import {
 	type ClientConfig,
 	type HttpClient,

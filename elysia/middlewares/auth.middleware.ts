@@ -1,5 +1,5 @@
-import { t } from '@rniverse/utils';
 import { cxt$req } from '@rniverse/utils/context';
+import { t } from '@rniverse/utils/valibot';
 import Elysia from 'elysia';
 import type { Auth, AuthFailure } from '../../lib/auth';
 

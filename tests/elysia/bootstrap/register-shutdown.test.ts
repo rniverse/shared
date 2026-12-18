@@ -45,7 +45,7 @@ describe('registerShutdown', () => {
 	});
 });
 
-// The `process.listenerCount('SIGINT') === 0` dedup guard and the actual
+// The once-per-process listener guard and the actual
 // SIGINT/SIGTERM -> shutdown() -> process.exit() wiring only mean something
 // end-to-end, in a process this test file doesn't itself pollute — run it in
 // a real, disposable child process instead of the shared bun:test process.
@@ -67,6 +67,36 @@ describe('registerShutdown — real signal wiring (subprocess)', () => {
 
 		const output = proc.stdout;
 		const reader = output.getReader();
+		const decoder = new TextDecoder();
+		let buffered = '';
+		while (!buffered.includes('READY')) {
+			const { value, done } = await reader.read();
+			if (done) break;
+			buffered += decoder.decode(value);
+		}
+		reader.releaseLock();
+
+		proc.kill('SIGINT');
+		const exitCode = await proc.exited;
+
+		expect(exitCode).toBe(0);
+	});
+});
+
+describe('registerShutdown — another SIGINT listener (subprocess)', () => {
+	test('still wires shutdown when a library listened for SIGINT first', async () => {
+		const script = `
+			process.on('SIGINT', () => {});
+			import('${import.meta.dir}/../../../elysia/bootstrap.ts').then(({ registerShutdown }) => {
+				registerShutdown({ onShutdown: async () => console.log('SHUTDOWN') });
+				console.log('READY');
+			});
+		`;
+		const proc = Bun.spawn(['bun', '-e', script], {
+			stdout: 'pipe',
+			stderr: 'pipe',
+		});
+		const reader = proc.stdout.getReader();
 		const decoder = new TextDecoder();
 		let buffered = '';
 		while (!buffered.includes('READY')) {

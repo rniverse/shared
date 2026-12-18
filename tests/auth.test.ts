@@ -1,7 +1,7 @@
 import { afterAll, beforeAll, describe, expect, test } from 'bun:test';
 import { auth } from '@elysia/middlewares/auth.middleware';
 import { createAuth } from '@lib/auth';
-import { jose } from '@rniverse/utils';
+import { jose } from '@rniverse/utils/jose';
 import Elysia from 'elysia';
 
 type Payload = { sub: string; fid: string };

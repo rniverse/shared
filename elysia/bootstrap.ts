@@ -1,11 +1,11 @@
 import { openapi } from '@elysiajs/openapi';
-import { log, runWithContext } from '@rniverse/utils';
-import { cxt$req } from '@rniverse/utils/context';
+import { cxt$req, runWithContext } from '@rniverse/utils/context';
+import { log } from '@rniverse/utils/logger';
 import { trace$ } from '@rniverse/utils/request';
 import { toJsonSchema } from '@valibot/to-json-schema';
 import Elysia from 'elysia';
 import type { ErrorSpec } from '../lib/error';
-import { logger } from './middlewares/log.middleware';
+import { FAILURE_KEY, logger } from './middlewares/log.middleware';
 
 // Generalizes the Elysia app shell every service was hand-rolling
 // identically: onError envelope, openapi docs, and the per-request
@@ -48,10 +48,12 @@ export function createApp(options: CreateAppOptions) {
 		.onError(({ error, code, set }) => {
 			const spec = __classify(error, code, errors);
 			set.status = spec.status;
-			// One log line per failure: a client mistake (4xx) is a warning, our
-			// own failure (5xx) an error with the full stack.
-			if (spec.status >= 500) log.error(error, 'request failed');
-			else log.warn(__detail(error, code), 'request rejected');
+			// Not logged here: the access log writes one line per request and
+			// attaches this failure to it (warn for 4xx, error + stack for 5xx).
+			cxt$req.set(
+				FAILURE_KEY,
+				spec.status >= 500 ? error : __detail(error, code),
+			);
 			return {
 				ok: false,
 				error: { code: spec.code, message: spec.message },
@@ -103,6 +105,7 @@ export type RegisterShutdownOptions = {
 };
 
 const SHUTDOWN_TIMEOUT_MS = 15_000;
+const LISTENERS_ATTACHED = Symbol.for('@rniverse/shared.shutdown-listeners');
 
 export function registerShutdown(options: RegisterShutdownOptions) {
 	const { onShutdown, timeoutMs = SHUTDOWN_TIMEOUT_MS } = options;
@@ -137,11 +140,13 @@ export function registerShutdown(options: RegisterShutdownOptions) {
 		await shutdown('UNKNOWN_ERROR');
 	};
 
-	// Cheap insurance against this block itself running twice in one
-	// process (e.g. a `bun run <script>` -> shell -> `bun run` chain
-	// plausibly double-forwarding one Ctrl-C) — not the fix for duplicate
-	// shutdowns, that's the `isShuttingDown` flag above.
-	if (process.listenerCount('SIGINT') === 0) {
+	// Attach the process listeners once per process. A flag on globalThis,
+	// not `process.listenerCount('SIGINT') === 0`: any other library that
+	// listens for SIGINT made that check skip our wiring entirely, and a
+	// second copy of this package in node_modules would not see a module flag.
+	const flags = globalThis as { [LISTENERS_ATTACHED]?: true };
+	if (!flags[LISTENERS_ATTACHED]) {
+		flags[LISTENERS_ATTACHED] = true;
 		process.on('uncaughtException', unknownErrorListener);
 		process.on('unhandledRejection', unknownErrorListener);
 		process.on('SIGINT', () => shutdown('SIGINT'));

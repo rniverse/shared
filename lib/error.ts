@@ -1,4 +1,4 @@
-import { sync$seq } from '@rniverse/utils';
+import { sync$seq } from '@rniverse/utils/seq';
 
 // Generalizes the `[key, message, status]` list + AppError pattern every
 // service was hand-rolling identically (only the `list` content ever

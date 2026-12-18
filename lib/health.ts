@@ -1,5 +1,5 @@
-import { log } from '@rniverse/utils';
 import { lazy } from '@rniverse/utils/lazy';
+import { log } from '@rniverse/utils/logger';
 import { timeout } from '@rniverse/utils/resilience';
 import type { Result } from '@rniverse/utils/result';
 
