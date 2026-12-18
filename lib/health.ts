@@ -1,7 +1,8 @@
-import { log } from '@rniverse/utils';
 import { lazy } from '@rniverse/utils/lazy';
+import { log } from '@rniverse/utils/logger';
 import { timeout } from '@rniverse/utils/resilience';
 import type { Result } from '@rniverse/utils/result';
+import { isShuttingDown } from './lifecycle';
 
 // Framework-free health checks: one cached entry per connection / service,
 // four signals (live, startup, ready, details) returned as plain
@@ -50,8 +51,11 @@ export type Report = {
 
 export type HealthResponse<B = unknown> = { code: number; body: B };
 
-/** Where the owning registry is in its life. */
-export type Phase = 'starting' | 'ready' | 'closing';
+/**
+ * Where the owning registry is in its life. `failed`: `init()` (or `close()`)
+ * failed. `closed`: `close()` finished.
+ */
+export type Phase = 'starting' | 'ready' | 'closing' | 'failed' | 'closed';
 
 export type HealthOptions = {
 	/** ms a settled result stays fresh. Default 30_000. */
@@ -156,8 +160,9 @@ function toCheck(entry: Entry, settled: Settled | undefined): Check {
 }
 
 // 503: a required entry failed, or the registry isn't ready (still starting,
-// or shutting down). 504: nothing required failed, but a required entry has
-// no result yet. 200 otherwise — `warn` is still serving.
+// failed, closed, or the process is shutting down). 504: nothing required
+// failed, but a required entry has no result yet. 200 otherwise — `warn` is
+// still serving.
 function codeOf(checks: Check[], phase: Phase): number {
 	const required = checks.filter((c) => c.required);
 	if (phase !== 'ready') return 503;
@@ -182,6 +187,14 @@ export function createHealth(config: {
 	const wait = config.options?.wait ?? HEALTH_DEFAULTS.wait;
 	const entries = config.probes.map((probe) => createEntry(probe, ttl));
 
+	// Not ready from the moment the process starts shutting down, before the
+	// registry itself closes: during a pre-stop delay and the drain, a load
+	// balancer must already take this instance out of rotation.
+	const phaseNow = (): Phase => {
+		const phase = config.phase();
+		return phase === 'ready' && isShuttingDown() ? 'closing' : phase;
+	};
+
 	// All covered entries are read (and refreshed) in parallel.
 	const run = async (covered: Entry[]) => {
 		const settled = await Promise.all(covered.map((e) => e.read(wait)));
@@ -189,7 +202,7 @@ export function createHealth(config: {
 			covered.map((e, i) => [e.probe.name, toCheck(e, settled[i])]),
 		);
 		const list = Object.values(checks);
-		const code = codeOf(list, config.phase());
+		const code = codeOf(list, phaseNow());
 		return { code, status: statusOf(list, code), checks };
 	};
 
@@ -199,9 +212,10 @@ export function createHealth(config: {
 			return { code: 200, body: { status: 'pass' } };
 		},
 
-		/** `init()` has finished. */
+		/** `init()` has finished, and nothing failed or closed since. */
 		startup(): HealthResponse<{ status: Status }> {
-			const started = config.phase() !== 'starting';
+			const phase = config.phase();
+			const started = phase === 'ready' || phase === 'closing';
 			return {
 				code: started ? 200 : 503,
 				body: { status: started ? 'pass' : 'fail' },

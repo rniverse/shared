@@ -1,7 +1,9 @@
 import { afterAll, beforeAll, describe, expect, test } from 'bun:test';
+import { createApp } from '@elysia/bootstrap';
 import { auth } from '@elysia/middlewares/auth.middleware';
 import { createAuth } from '@lib/auth';
-import { jose } from '@rniverse/utils';
+import { createErrorEnum } from '@lib/error';
+import { jose } from '@rniverse/utils/jose';
 import Elysia from 'elysia';
 
 type Payload = { sub: string; fid: string };
@@ -132,15 +134,65 @@ describe('lib/auth — strict', () => {
 		});
 	});
 
-	test('strict on an already-verified user skips the signature check', async () => {
+	test('strict on a user this verifier verified skips the signature check', async () => {
 		const v = createAuth<Payload>({
 			source: { key: publicPEM },
 			issuer: ISSUER,
 			check: async () => false,
 		});
-		expect(await v.verify({ user, strict: true })).toEqual({
+		const verified = await v.verify({ token: await sign(user) });
+		if (!verified.ok) throw new Error('setup: token should verify');
+		expect(await v.verify({ user: verified.data, strict: true })).toEqual({
 			ok: true,
-			data: user,
+			data: verified.data,
+		});
+	});
+
+	test('a user it did not verify is not trusted: the token decides', async () => {
+		const v = createAuth<Payload>({
+			source: { key: publicPEM },
+			issuer: ISSUER,
+			check: async () => false,
+		});
+		const forged = { sub: 'forged', fid: 'x' };
+		expect(await v.verify({ user: forged })).toEqual({
+			ok: false,
+			error: 'missing',
+		});
+		expect(await v.verify({ user: forged, strict: true })).toEqual({
+			ok: false,
+			error: 'missing',
+		});
+		expect(
+			await v.verify({ user: forged, token: 'garbage', strict: true }),
+		).toEqual({ ok: false, error: 'invalid' });
+	});
+
+	test("a user another verifier verified is not trusted: this one's audience decides", async () => {
+		const a = createAuth<Payload>({
+			source: { key: publicPEM },
+			issuer: ISSUER,
+			audience: 'svc-a',
+		});
+		const b = createAuth<Payload>({
+			source: { key: publicPEM },
+			issuer: ISSUER,
+			audience: 'svc-b',
+			check: async () => false,
+		});
+		const token = await new jose.SignJWT(user)
+			.setProtectedHeader({ alg: 'RS256' })
+			.setIssuedAt()
+			.setIssuer(ISSUER)
+			.setAudience('svc-a')
+			.setExpirationTime('5m')
+			.sign(privateKey);
+		const byA = await a.verify({ token });
+		if (!byA.ok) throw new Error('setup: token should verify for svc-a');
+
+		expect(await b.verify({ user: byA.data, token, strict: true })).toEqual({
+			ok: false,
+			error: 'invalid',
 		});
 	});
 
@@ -233,7 +285,8 @@ describe('elysia — auth guards', () => {
 
 	test('base: no token is unauthorized, a bad one invalid, a good one passes', async () => {
 		const { app: a } = app();
-		expect((await a.handle(new Request('http://local/base'))).status).toBe(422); // header schema
+		// No token is an auth failure, not a validation error.
+		expect((await a.handle(new Request('http://local/base'))).status).toBe(401);
 		expect((await call(a, '/base', 'garbage')).status).toBe(403);
 		const res = await call(a, '/base', await sign(user));
 		expect(res.status).toBe(200);
@@ -254,5 +307,228 @@ describe('elysia — auth guards', () => {
 	test('strict without a check throws at setup', () => {
 		const { guard } = app();
 		expect(() => guard.strict).toThrow('needs a verifier with `check`');
+	});
+});
+
+describe('lib/auth — review fixes', () => {
+	test('bearer scheme is case-insensitive', () => {
+		const { bearer } = createAuth<Payload>({
+			source: { key: 'unused' },
+			issuer: 'x',
+		});
+		expect(bearer('bearer abc')).toBe('abc');
+		expect(bearer('BEARER  abc')).toBe('abc');
+	});
+});
+
+describe('lib/auth — required claims and audience (review fixes)', () => {
+	test('a token without exp is invalid', async () => {
+		const v = createAuth<Payload>({
+			source: { key: publicPEM },
+			issuer: ISSUER,
+		});
+		const noExp = await new jose.SignJWT(user)
+			.setProtectedHeader({ alg: 'RS256', kid: 'key-1' })
+			.setIssuer(ISSUER)
+			.sign(privateKey);
+		expect(await v.verify({ token: noExp })).toEqual({
+			ok: false,
+			error: 'invalid',
+		});
+	});
+
+	test('with an audience set, a token for another service is invalid', async () => {
+		const v = createAuth<Payload>({
+			source: { key: publicPEM },
+			issuer: ISSUER,
+			audience: 'notify',
+		});
+		const forAham = await new jose.SignJWT(user)
+			.setProtectedHeader({ alg: 'RS256', kid: 'key-1' })
+			.setIssuer(ISSUER)
+			.setAudience('aham')
+			.setExpirationTime('5m')
+			.sign(privateKey);
+		expect((await v.verify({ token: forAham })).ok).toBe(false);
+	});
+});
+
+describe('lib/auth — claims, clock and algorithms (review fixes)', () => {
+	const now = () => Math.floor(Date.now() / 1000);
+	const raw = (
+		claims: Record<string, unknown>,
+		header: Record<string, unknown> = {},
+	) =>
+		new jose.SignJWT(claims)
+			.setProtectedHeader({ alg: 'RS256', kid: 'key-1', ...header })
+			.sign(privateKey);
+	const verifier = (options: Partial<Parameters<typeof createAuth>[0]> = {}) =>
+		createAuth<Payload>({
+			source: { key: publicPEM },
+			issuer: ISSUER,
+			...options,
+		});
+	const base = () => ({ iss: ISSUER, fid: 'f', exp: now() + 60 });
+
+	test('sub must be a non-empty string', async () => {
+		const v = verifier();
+		for (const sub of [42, '', '   ', { a: 1 }, null]) {
+			const token = await raw({ ...base(), sub });
+			expect(await v.verify({ token })).toEqual({
+				ok: false,
+				error: 'invalid',
+			});
+		}
+		const token = await raw({ ...base() });
+		expect((await v.verify({ token })).ok).toBe(false);
+	});
+
+	test('nbf a little ahead passes within the default 30s tolerance', async () => {
+		const token = await raw({ ...base(), sub: 'u', nbf: now() + 2 });
+		expect((await verifier().verify({ token })).ok).toBe(true);
+	});
+
+	test('clockTolerance is configurable', async () => {
+		const token = await raw({ ...base(), sub: 'u', nbf: now() + 2 });
+		expect((await verifier({ clockTolerance: 0 }).verify({ token })).ok).toBe(
+			false,
+		);
+		const justExpired = await raw({ ...base(), sub: 'u', exp: now() - 5 });
+		expect((await verifier().verify({ token: justExpired })).ok).toBe(true);
+		expect(
+			(await verifier({ clockTolerance: 0 }).verify({ token: justExpired })).ok,
+		).toBe(false);
+	});
+
+	test('an iat in the future beyond the tolerance is invalid', async () => {
+		const token = await raw({ ...base(), sub: 'u', iat: now() + 3_600 });
+		expect(await verifier().verify({ token })).toEqual({
+			ok: false,
+			error: 'invalid',
+		});
+	});
+
+	test('maxTokenAge rejects an old token and one without iat', async () => {
+		const v = verifier({ maxTokenAge: 600 });
+		const old = await raw({ ...base(), sub: 'u', iat: now() - 3_600 });
+		const noIat = await raw({ ...base(), sub: 'u' });
+		const fresh = await raw({ ...base(), sub: 'u', iat: now() });
+		expect((await v.verify({ token: old })).ok).toBe(false);
+		expect((await v.verify({ token: noIat })).ok).toBe(false);
+		expect((await v.verify({ token: fresh })).ok).toBe(true);
+	});
+
+	test('typ is checked when set', async () => {
+		const refresh = await raw({ ...base(), sub: 'u' }, { typ: 'refresh+jwt' });
+		expect((await verifier().verify({ token: refresh })).ok).toBe(true);
+		expect(
+			(await verifier({ typ: 'at+jwt' }).verify({ token: refresh })).ok,
+		).toBe(false);
+	});
+
+	test('only RS256: alg none and HS256 tokens are invalid', async () => {
+		const v = verifier();
+		const claims = { ...base(), sub: 'u' };
+		const none = new jose.UnsecuredJWT(claims).encode();
+		const hs = await new jose.SignJWT(claims)
+			.setProtectedHeader({ alg: 'HS256' })
+			.sign(new TextEncoder().encode(publicPEM));
+		for (const token of [none, hs]) {
+			expect(await v.verify({ token })).toEqual({
+				ok: false,
+				error: 'invalid',
+			});
+		}
+	});
+});
+
+// Through createApp, as services mount them: the service's own AppError
+// envelope for 401s, other headers untouched on a guarded route.
+describe('elysia — auth guards inside createApp', () => {
+	const enums = createErrorEnum([
+		['NOT_FOUND', 'Not found', 404],
+		['VALIDATION_FAILED', 'Validation failed', 422],
+		['INTERNAL_ERROR', 'Internal error', 500],
+		['UNAUTHORIZED', 'Unauthorized', 401],
+		['INVALID_TOKEN', 'Invalid token', 401],
+	] as const);
+	const errors = {
+		AppError: enums.AppError,
+		NOT_FOUND: enums.spec('NOT_FOUND'),
+		VALIDATION_FAILED: enums.spec('VALIDATION_FAILED'),
+		INTERNAL_ERROR: enums.spec('INTERNAL_ERROR'),
+	};
+
+	function build() {
+		const guard = auth(
+			createAuth<Payload>({
+				source: { key: publicPEM },
+				issuer: ISSUER,
+				check: async (p) => p.sub === 'blocked',
+			}),
+			{
+				unauthorized: () => new enums.AppError('UNAUTHORIZED'),
+				invalid: () => new enums.AppError('INVALID_TOKEN'),
+			},
+		);
+		const api = new Elysia()
+			.use(
+				new Elysia({ prefix: '/me' })
+					.use(guard.base)
+					.get('/', ({ user, headers }) => ({
+						sub: user.sub,
+						key: headers['idempotency-key'] ?? null,
+					})),
+			)
+			.use(
+				new Elysia({ prefix: '/strict' })
+					// ctx.user from somewhere other than `base` is not trusted
+					.derive({ as: 'scoped' }, () => ({
+						user: { sub: 'forged', fid: 'x' },
+					}))
+					.use(guard.strict)
+					.get('/', ({ user }: any) => ({ sub: user.sub })),
+			);
+		return createApp({ api, errors, openapi: false });
+	}
+
+	const get = (path: string, headers: Record<string, string> = {}) =>
+		build().handle(new Request(`http://localhost${path}`, { headers }));
+
+	test('no token: 401 in the service envelope', async () => {
+		const res = await get('/me/');
+		expect(res.status).toBe(401);
+		expect(await res.json()).toEqual({
+			ok: false,
+			error: { code: enums.codes.UNAUTHORIZED, message: 'Unauthorized' },
+		});
+	});
+
+	test('a bad token: 401 INVALID_TOKEN', async () => {
+		const res = await get('/me/', { authorization: 'Bearer garbage' });
+		expect(res.status).toBe(401);
+		const body = (await res.json()) as { error: { code: string } };
+		expect(body.error.code).toBe(enums.codes.INVALID_TOKEN);
+	});
+
+	test('a good token passes, and other headers reach the handler', async () => {
+		const res = await get('/me/', {
+			authorization: `Bearer ${await sign(user)}`,
+			'idempotency-key': 'k1',
+		});
+		expect(res.status).toBe(200);
+		expect(await res.json()).toEqual({ sub: 'user-1', key: 'k1' });
+	});
+
+	test('strict ignores a ctx.user it did not verify', async () => {
+		expect((await get('/strict/')).status).toBe(401);
+		const res = await get('/strict/', {
+			authorization: `Bearer ${await sign(user)}`,
+		});
+		expect(await res.json()).toEqual({ sub: 'user-1' });
+		const blocked = await get('/strict/', {
+			authorization: `Bearer ${await sign({ sub: 'blocked', fid: 'f' })}`,
+		});
+		expect(blocked.status).toBe(401);
 	});
 });

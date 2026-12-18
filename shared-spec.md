@@ -77,6 +77,12 @@ for `createErrorEnum` (two independent error lists, two independent
 `AppError` classes) and for `createApp` (nothing here prevents building two
 separate Elysia app instances, though no current service does).
 
+**The one exception is the process shutdown** (§7): a process has one set of
+signals and exits once, so `registerShutdown()` keeps one shutdown state per
+process (on `globalThis`, so a second copy of this package in `node_modules`
+joins it) with a list of handlers. Tests reset it with `__resetShutdown()`
+from `elysia/shutdown.ts`, which is not exported from the package.
+
 ## 4. Package layout & exports
 
 ```
@@ -163,8 +169,11 @@ fits. A connectors link's `health()` and `close()` never throw (failures come
 back as a `Result`), and its `health()` is time-limited, so one hung
 dependency can't stall the aggregate report.
 `required` drives both connect and health-check behavior: a required
-connector is awaited at `init()` and failing at `connect()` is fatal
-(`process.exit(1)`); an optional one **connects in the background** — not
+connector is awaited at `init()` and failing at `connect()` (or not
+connecting within `connectTimeout`, default 30 s) rejects `init()` — the
+library never exits the process; `boot()` turns that rejection into exit 1.
+On that failure the registry closes the required connections that did
+connect, and any that land later. An optional one **connects in the background** — not
 awaited, so a slow or unreachable dependency never holds up boot; a failure
 is logged as a warning and only its own health entry reports it. Only a
 *required* connection fails readiness; an optional one is a `warn` in
@@ -204,12 +213,14 @@ them (`elysia/plugins/health.plugin.ts` maps them to `/health/live`,
 | Signal | Checks | Code | Body |
 |---|---|---|---|
 | `live()` | nothing external | always 200 | `{ status: 'pass' }` |
-| `startup()` | `init()` finished | 200 / 503 | `{ status }` |
+| `startup()` | `init()` finished; 503 again after a failed `init()` or `close()` | 200 / 503 | `{ status }` |
 | `ready()` | required connections | 200 / 503 / 504 | `{ status }` |
 | `details()` | every connection + service | 200 / 503 / 504 | `{ status, service, version?, checks }` |
 
 - 503: a required entry failed, or the registry isn't `READY` (starting,
-  closing — so a load balancer stops routing before connections close).
+  failed, closing or closed — so a load balancer stops routing before
+  connections close). The phases the registry reports are `starting`,
+  `ready`, `closing`, `failed` (`ERROR`) and `closed`.
   504: nothing required failed, but a required entry has no result yet.
   200 otherwise; `status` is `pass`, or `warn` when something optional
   failed.
@@ -233,6 +244,7 @@ function createRegistry(config: {
   connections?: ConnectionConfiguration[];
   http?: HttpConfiguration[];
   health?: { ttl?: number; wait?: number; attempts?: number; timeout?: number };
+  connectTimeout?: number; // ms per required connect at init(); default 30_000, 0 = wait forever
 }): {
   connections: () => { init, close, status };
   http: () => Map<string, HttpClient>;
@@ -251,6 +263,15 @@ check because optional connections still connecting logged "unhealthy" at
 every boot; now they're a `warn`, and a still-connecting one only holds the
 check up to `wait`.) It returns nothing; a failing check is never fatal.
 
+Lifecycle rules (2026-12-18):
+- `init()` is memoised: concurrent calls share one run and connect once. A
+  failed run stays failed; `init()` after `close()` rejects.
+- `close()` may run at any time, also while `init()` is still connecting:
+  it marks the registry closing at once, closes every connector, and a
+  connection that finishes connecting afterwards is closed again. An
+  `init()` interrupted that way rejects (`close() was called during
+  init()`) and never sets `READY`. Concurrent `close()` calls share one run.
+
 ## 5a. `lib/auth.ts` + `elysia/middlewares/auth.middleware.ts` — access tokens
 
 Moved from aham (2026-11-22). `lib/auth.ts` verifies only — signing and the
@@ -261,11 +282,20 @@ passes its key source from its own config.
 createAuth<P extends { sub: string }>({
   source: { key: string } | { jwks: string }, // issuer: its PEM public key; others: the issuer's JWKS URL
   issuer: string,                             // expected `iss`
+  audience?: string | string[],               // expected `aud`; optional until the issuer stamps one per service
+  clockTolerance?: number,                    // seconds of skew on exp/nbf/iat; default 30
+  maxTokenAge?: number,                       // seconds since `iat`; requires `iat`; default none
+  typ?: string,                               // expected `typ` header; default not checked
   check?: (payload: P) => Promise<boolean>,   // strict only: true = blocked
 }): { strict: boolean; bearer(header); verify({ token?, user?, strict? }): Promise<Result<P, 'missing' | 'invalid' | 'blocked'>> }
 ```
 
-RS256 is pinned. A `{ jwks }` source uses jose `createRemoteJWKSet`: keys are
+RS256 is pinned. `exp` and `sub` are required; `sub` must be a non-empty
+string (it becomes `userId` on logs and `x-user-id`), and an `iat` in the
+future beyond the tolerance is invalid. Without `audience`, a token minted
+for any service of the same issuer passes — set it once aham stamps `aud`.
+`verify({ user })` skips the signature check only for a payload this
+verifier itself returned; any other `user` is ignored and the token decides. A `{ jwks }` source uses jose `createRemoteJWKSet`: keys are
 fetched on first use, cached, and refetched on an unknown `kid`, so a key
 rotation in aham needs no change elsewhere. Other services only need
 `AUTH_SERVICE_URL` (aham serves `/.well-known/jwks.json`).
@@ -276,7 +306,9 @@ had: `soft` never throws and gives `user | undefined`; `base` requires a
 valid token; `strict` adds `check` and reuses `base`'s `user`. `missing` maps
 to `unauthorized()`, `invalid` / `blocked` to `invalid()`, so each service
 keeps its own error envelope. Every guard sets `userId` on the request
-context. Reading `strict` from a verifier without `check` throws.
+context. Reading `strict` from a verifier without `check` throws. The guards
+declare `authorization` as a loose object, so every other header still
+reaches the handler.
 
 ## 6. Kafka producers / consumers — owned by the service
 
@@ -304,6 +336,7 @@ between calls, no special hook needed here.
 type CreateAppOptions = {
   api: any; // the caller's own Elysia instance — used structurally only
   errors: { AppError: new (...) => {...}; NOT_FOUND: ErrorSpec; VALIDATION_FAILED: ErrorSpec; INTERNAL_ERROR: ErrorSpec };
+  openapi?: boolean; // mount /openapi; default below
 };
 ```
 `errors` bundles `AppError` *alongside* the three specs it needs, as one
@@ -312,11 +345,20 @@ object — not a separate parameter — because both come from the same
 consumer's `BOOTSTRAP_ERRORS` constant, §9). Builds the app with:
 - `.error({ AppError })` + a global `onError` that returns the
   `{ok: false, error: {code, message}}` envelope for `AppError` instances,
-  Elysia's own `VALIDATION`/`NOT_FOUND` internal errors (mapped to the
-  caller's specs), and anything else (mapped to `INTERNAL_ERROR`) — no
-  path leaks Elysia's raw internal error shape.
-- `.use(openapi({...}))` — valibot-to-JSON-Schema wiring, `errorMode:
-  'ignore'` (§2).
+  Elysia's own `VALIDATION`/`PARSE` (a malformed body — both map to
+  `VALIDATION_FAILED`, 422) and `NOT_FOUND` errors (mapped to the caller's
+  specs), and anything else (mapped to `INTERNAL_ERROR`) — no path leaks
+  Elysia's raw internal error shape. An `AppError` whose `status_code` is
+  not an HTTP status (integer 100-599) is a 500. A thrown Elysia
+  `status(code, body)` (Elysia's own idiom) keeps its status and body.
+  `onError` logs nothing: it leaves a summary of the failure for the access
+  log (§9).
+- `openapi({...})` — valibot-to-JSON-Schema wiring, `errorMode: 'ignore'`
+  (§2). Mounted at `/openapi` (and `/openapi/json`) unless turned off.
+  Default: on, except with `NODE_ENV=production`; the env var
+  `OPENAPI_ENABLED=true|false` overrides that default; the `openapi`
+  option overrides both. The docs are unauthenticated, so production keeps
+  them off unless a service opts in.
 - `.use(api)` — the caller's routes, mounted last.
 - Rewraps `app.handle` via `cxt$req.bindFetch` so every request — whether
   arriving through `Bun.serve` or a direct `app.handle()` call in tests —
@@ -334,28 +376,47 @@ route-level type inference.
 Thin `Bun.serve()` wrapper — `{port, host}` in, a logged "Elysia is
 running at ..." line, returns the server.
 
-### `registerShutdown({onShutdown})`
+### `registerShutdown({ onShutdown, timeoutMs? })`
 
-Wires `SIGINT`/`SIGTERM`/`uncaughtException`/`unhandledRejection` to one
-`shutdown(signal)` body, guarded by an `isShuttingDown` flag so the body
-runs at most once per process even if a signal is double-forwarded (e.g.
-a shell wrapping `bun run` re-raising it) or fires from two listeners at
-once. `process.listenerCount('SIGINT') === 0` gate is separate, cheaper
-insurance against this whole block running twice in one process — not the
-actual duplicate-shutdown fix, which is the flag.
+One shutdown per process (`elysia/shutdown.ts`). Every call adds its
+handler to one list; `SIGINT`/`SIGTERM`/`uncaughtException`/
+`unhandledRejection` are attached once per process (a flag in the shared
+state, not a `process.listenerCount('SIGINT')` gate, which another library's
+listener used to defeat). The first trigger runs the list once, in
+registration order — every handler runs even when an earlier one threw —
+under one deadline (the largest `timeoutMs` registered, default 15 s), then
+exits. Later triggers join the running shutdown (a double-forwarded signal
+runs nothing twice).
 
-### `boot(init, serverConfig, onShutdown)`
+Handlers are called `onShutdown(signal, info)`: the signal (`'SIGINT'`,
+`'SIGTERM'`, or `'UNKNOWN_ERROR'` for an uncaught error or a failed boot)
+and `{ error? }`. A handler that takes only `signal` keeps working.
+
+Exit code: 0 only when a signal started the shutdown and every handler
+finished; 1 after an uncaught exception, an unhandled rejection, a failed
+boot, a handler that threw, or the deadline. The deadline timer is not
+`unref`'d — a hung handler is often the only thing left on the event loop,
+and an unref'd timer let the process end with 0 before it fired. An error
+also sets `process.exitCode = 1` at once: after an unhandled rejection with
+nothing else on the loop, Bun can end the process before the handlers run,
+and it must not end with 0.
+
+Returns `{ shutdown(signal), unknownErrorListener }`, both bound to the
+process's one shutdown.
+
+### `boot(init, serverConfig, onShutdown, options?)`
 
 ```ts
-export function boot<App extends {handle: unknown}>(
+export function boot<App extends { handle: unknown }>(
   init: () => Promise<App>,
-  serverConfig: {port: number; host: string},
-  onShutdown: (signal: string) => Promise<void>,
-): void {
-  const {unknownErrorListener} = registerShutdown({onShutdown});
-  runWithContext(async () => init().then((app) => listen(app, serverConfig)), {requestId: 'SERVER_LOG'})
-    .catch(unknownErrorListener);
-}
+  serverConfig: { port: number; host: string },
+  onShutdown: (signal: string, info: { error?: unknown }) => Promise<void> | void,
+  options?: {
+    timeoutMs?: number;      // whole shutdown; default 15_000
+    drainTimeoutMs?: number; // in-flight requests; default (timeoutMs - preStopDelayMs) / 2
+    preStopDelayMs?: number; // keep serving after SIGTERM/SIGINT; default 0
+  },
+): void
 ```
 Folds the `if (import.meta.main) { ... }` body that was byte-identical
 between `aham` and `notify` — wire shutdown, then run
@@ -364,6 +425,31 @@ logs carry a `requestId`. The `import.meta.main` guard itself stays in
 each caller's own `index.ts`: `import.meta` is per-module, checking it
 inside `shared` would only ever reflect `shared`'s own module, never the
 calling repo's.
+
+- **Failed boot exits 1.** A rejected `init()` (a required connection
+  down) or a failed `listen` logs `Startup failed`, runs `onShutdown`
+  (`'UNKNOWN_ERROR'`) so whatever did connect is closed, and exits 1.
+- **Graceful drain.** boot keeps the server `listen` returned. On shutdown
+  it waits `preStopDelayMs` (signals only), then `server.stop()`: no new
+  connections, in-flight requests finish. After `drainTimeoutMs` the ones
+  still running are cut (`server.stop(true)`). Only then does `onShutdown`
+  run, so connections close once nothing uses them.
+- **Budgets checked at boot.** Each of the three is 0 to 2^31 - 1 ms, and
+  `preStopDelayMs + drainTimeoutMs < timeoutMs`, or `boot` throws: the
+  rest of `timeoutMs` is `onShutdown`'s. The default drain is half of what
+  the delay leaves, so `onShutdown` gets the other half.
+- **Readiness 503 from the signal on.** The shutdown sets a process-wide
+  flag (`isShuttingDown()`, exported from `@rniverse/shared` and
+  `@rniverse/shared/elysia`) before the pre-stop delay; every registry's
+  readiness reads it, so a load balancer stops routing during the delay.
+  Services check it before starting work that would outlive the shutdown.
+- **A second signal forces exit 1.** SIGINT / SIGTERM at least 1 s after
+  the shutdown started exits 1 at once; sooner, it is taken as the same
+  signal delivered twice (Ctrl+C reaching both `bun run` and the script).
+- A signal while `init()` is still running: the server is never started.
+
+A service that calls `listen` + `registerShutdown` itself, rather than
+`boot`, must stop its server in its own `onShutdown`.
 
 ## 8. `lib/error.ts` — error-enum factory
 
@@ -394,7 +480,8 @@ richer error list stays entirely its own, `createErrorEnum` doesn't know
 or care what's in it beyond the `[key, message, status]` shape.
 
 `AppError`'s `status_code` falls back through `details?.status_code` →
-the list's declared `status[key]` → `400`, in that order — lets a caller
+the list's declared `status[key]` → `400`, in that order, each taken only
+when it is an HTTP status (an integer 100-599; `httpStatus()` checks it) — lets a caller
 override the status per-throw-site via `details` without needing a second
 list entry for the same logical error at a different status.
 
@@ -404,14 +491,26 @@ to be an `Error` (e.g. `notify`'s Kafka consumer catch blocks).
 
 ## 9. `elysia/middlewares/log.middleware.ts` — request logging
 
-**Confirmed.** `logger()` is an Elysia plugin logging one line on request
-start and one on response complete (method, path, status, elapsed ms —
-`error` level at 400+, `info` otherwise). **Path only, no querystring** —
-deliberate: a route carrying secrets in query params (an OAuth callback's
-`code`/`state`, in `aham`'s case) must never land in logs. Wired internally
-by `createApp()` (`.use(logger())`); no consumer imports this subpath
-directly today, though it's still exported standalone in case a future
-caller needs the plugin outside the full `createApp()` shell.
+`logger()` is an Elysia plugin logging a start line and **one** completion
+line per request (method, path, status, elapsed ms): `info` below 400, `warn`
+for 4xx, `error` for 5xx. The status is the one the client got — a returned
+`Response`'s or `status()`'s status first, then `set.status`. **Path only,
+no querystring** — deliberate: a route carrying secrets in query params (an
+OAuth callback's `code`/`state`, in `aham`'s case) must never land in logs.
+
+A failed request is logged once, on that completion line: `createApp`'s
+`onError` leaves what failed under the request context's `failure` key
+instead of logging it. 4xx: `{ reason }`; 5xx: `{ err }`. Never the error
+object itself: a summary of whitelisted fields (`type`, `message`, `code`,
+`key`, `status`, `stack` for 5xx only, and a `cause` the same way), so an
+`AppError`'s `details`, a request body or an HTTP client's headers never
+reach the log (pino's redaction only reaches a few levels down). A
+validation failure logs its messages.
+
+Built for `createApp()` (`.use(logger())`), which gives each request its own
+context (request id, failure). Used on its own it still times and logs
+each request, but failures show only through the status. No consumer
+imports it directly today.
 
 ## 10. Consumers — what each repo actually uses
 
@@ -462,13 +561,14 @@ tests/elysia/health.plugin.test.ts     — the four routes, prefix, details-only
 tests/elysia/log.middleware.test.ts    — logger() Elysia plugin
 tests/elysia/bootstrap/create-app.test.ts     — error envelope, context wrap, openapi
 tests/elysia/bootstrap/listen.test.ts         — Bun.serve wiring (spied)
-tests/elysia/bootstrap/register-shutdown.test.ts — signal/exit paths (spied + a real subprocess)
-tests/elysia/bootstrap/boot.test.ts           — the composed import.meta.main body
+tests/elysia/bootstrap/create-app.logging.test.ts — one log line per request, failure summaries
+tests/elysia/bootstrap/register-shutdown.test.ts — exit codes, handler list, deadline (spied + real subprocesses)
+tests/elysia/bootstrap/boot.test.ts           — the composed import.meta.main body, drain, failed boot
 tests/registry/connections.test.ts     — connection lifecycle/health/close
 tests/registry/http.test.ts            — named HTTP client map
 ```
 
-43 tests, 104 assertions, 100% line coverage on `registry.ts`/`error.ts`,
+137 tests as of 2026-12-18; line coverage was 100% on `registry.ts`/`error.ts`,
 99%+ overall (`bun test --coverage`). The one documented gap:
 `log.middleware.ts`'s `pathOf()` catch branch (an unparsable
 `request.url`) is unreachable through a real `Request` — Bun/undici always
@@ -484,7 +584,8 @@ as config, not an internal of it), `process.exit`/`Bun.serve` spies
 (can't let a test actually kill the runner or bind a real port), and one
 throwaway `bun -e` child process to prove `SIGINT` really is wired to a
 clean `process.exit(0)` without polluting the shared test process's
-global signal-listener state.
+global signal-listener state (and, the same way, that an uncaught error,
+an unhandled rejection, a hung handler and a failed boot exit 1).
 
 **Local test infrastructure — Docker Compose, not live cloud creds.**
 `docker-compose.yml` at the repo root brings up `postgres:18-trixie`
@@ -523,7 +624,12 @@ reverting.
 
 ## Discrepancies found while writing this document
 
-None — this document was written directly from current source
+2026-12-18 review: §5 still said a failed required connect calls
+`process.exit(1)` (the library throws; `boot` exits), §7 still described the
+`listenerCount` gate and a per-call shutdown flag, and audience, timeouts,
+`PARSE` → 422 and one-line logging were missing. Updated above.
+
+Originally: none — this document was written directly from current source
 (`lib/registry.ts`, `lib/bootstrap.ts`, `lib/error.ts`,
 `middlewares/log.middleware.ts`, `package.json`, both consumers'
 `bun.lock` and call sites), not backfilled from an earlier design doc, so
