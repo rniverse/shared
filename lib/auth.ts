@@ -29,11 +29,24 @@ export type AuthOptions<P> = {
 	 * without it, a token minted for any service of the same issuer passes.
 	 */
 	audience?: string | string[];
+	/**
+	 * Seconds of clock skew allowed between the issuer and this service on
+	 * `exp`, `nbf` and `iat`. Default 30.
+	 */
+	clockTolerance?: number;
+	/**
+	 * Oldest accepted token, in seconds since its `iat` (a token without
+	 * `iat` is then invalid). Default none: `exp` alone bounds a token's life.
+	 */
+	maxTokenAge?: number;
+	/** Expected `typ` header, e.g. `'at+jwt'`. Default none (not checked). */
+	typ?: string;
 	/** Strict verification only: resolve `true` when the token is blocked. */
 	check?: (payload: P) => Promise<boolean>;
 };
 
 const ALGORITHMS = ['RS256'];
+const CLOCK_TOLERANCE_SEC = 30;
 
 /**
  * jose checks `exp` only when the token has one; a token without it would
@@ -44,8 +57,40 @@ const REQUIRED_CLAIMS = ['exp', 'sub'];
 /** RFC 7235: the auth scheme is case-insensitive. */
 const BEARER = /^bearer\s+(\S+)\s*$/i;
 
+/**
+ * Payloads this module verified itself. `verify({ user })` skips the
+ * signature check only for one of these, so a payload built anywhere else
+ * (or a `ctx.user` some other plugin set) is never taken as verified.
+ */
+const VERIFIED = new WeakSet<object>();
+
+/**
+ * What jose leaves to the caller: `sub` is a non-empty string (it becomes the
+ * user id on logs and on `x-user-id`), and `iat`, when present, is not in the
+ * future (jose checks that only together with `maxTokenAge`).
+ */
+function __claimsOk(
+	payload: { sub?: unknown; iat?: unknown },
+	tolerance: number,
+): boolean {
+	if (typeof payload.sub !== 'string' || payload.sub.trim() === '')
+		return false;
+	const { iat } = payload;
+	if (iat === undefined) return true;
+	if (typeof iat !== 'number' || !Number.isFinite(iat)) return false;
+	return iat <= Math.floor(Date.now() / 1000) + tolerance;
+}
+
 export function createAuth<P extends { sub: string }>(options: AuthOptions<P>) {
-	const { source, issuer, audience, check } = options;
+	const {
+		source,
+		issuer,
+		audience,
+		check,
+		maxTokenAge,
+		typ,
+		clockTolerance = CLOCK_TOLERANCE_SEC,
+	} = options;
 
 	// `algorithms` is pinned so a tampered header can't switch to a weaker alg.
 	const rules = {
@@ -53,6 +98,9 @@ export function createAuth<P extends { sub: string }>(options: AuthOptions<P>) {
 		issuer,
 		audience,
 		requiredClaims: REQUIRED_CLAIMS,
+		clockTolerance,
+		...(maxTokenAge === undefined ? {} : { maxTokenAge }),
+		...(typ === undefined ? {} : { typ }),
 	};
 	const decode: (token: string) => Promise<{ payload: P }> = (() => {
 		if ('key' in source) {
@@ -74,16 +122,21 @@ export function createAuth<P extends { sub: string }>(options: AuthOptions<P>) {
 		},
 
 		/**
-		 * Signature, expiry and issuer — and, when `strict`, the `check`. Pass
-		 * `user` instead of `token` to run only the strict check on an
-		 * already-verified payload.
+		 * Signature, expiry, issuer and claims — and, when `strict`, the
+		 * `check`. Pass `user` (a payload an earlier `verify` of this module
+		 * returned) to run only the strict check; any other `user` is ignored
+		 * and the `token` is verified instead.
 		 */
 		async verify(input: {
 			token?: string;
 			user?: P;
 			strict?: boolean;
 		}): Promise<Result<P, AuthFailure>> {
-			let payload = input.user;
+			if (input.strict && !check) {
+				throw new Error('auth: strict verification needs `check`');
+			}
+			let payload =
+				input.user && VERIFIED.has(input.user) ? input.user : undefined;
 			if (!payload) {
 				if (!input.token) return { ok: false, error: 'missing' };
 				try {
@@ -91,10 +144,13 @@ export function createAuth<P extends { sub: string }>(options: AuthOptions<P>) {
 				} catch {
 					return { ok: false, error: 'invalid' };
 				}
+				if (!__claimsOk(payload, clockTolerance)) {
+					return { ok: false, error: 'invalid' };
+				}
+				VERIFIED.add(payload);
 			}
-			if (input.strict) {
-				if (!check) throw new Error('auth: strict verification needs `check`');
-				if (await check(payload)) return { ok: false, error: 'blocked' };
+			if (input.strict && check && (await check(payload))) {
+				return { ok: false, error: 'blocked' };
 			}
 			return { ok: true, data: payload };
 		},

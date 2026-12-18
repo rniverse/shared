@@ -260,3 +260,133 @@ describe('createRegistry — connections, against a real Postgres', () => {
 		expect(body.checks.postgres?.circuit).toBe('closed');
 	});
 });
+
+describe('createRegistry — init/close lifecycle (review fixes)', () => {
+	// A connector that takes `ms` to connect and tracks whether it's open.
+	function slowConnector(ms: number, options: { fail?: boolean } = {}) {
+		const fake = {
+			connects: 0,
+			connected: false,
+			connect: async () => {
+				fake.connects++;
+				await Bun.sleep(ms);
+				if (options.fail) throw new Error('connect failed');
+				fake.connected = true;
+			},
+			close: async () => {
+				fake.connected = false;
+			},
+			health: async (): Promise<Result<void>> =>
+				fake.connected
+					? { ok: true }
+					: { ok: false, error: new Error('not connected') },
+		};
+		return fake;
+	}
+
+	test('close() during init(): never READY, and the late connection is closed', async () => {
+		const slow = slowConnector(50);
+		const registry = createRegistry({
+			name: 'test',
+			connections: [{ name: 'pg', connector: slow, required: true }],
+		});
+
+		const init = registry.connections().init();
+		await Bun.sleep(10);
+		await registry.connections().close();
+		await expect(init).rejects.toThrow('close() was called during init()');
+
+		expect(registry.connections().status()).toBe(CONNECTION_STATUS.CLOSED);
+		expect(slow.connected).toBe(false);
+		expect((await registry.health.ready()).code).toBe(503);
+	});
+
+	test('a failed required connection closes the ones that did (or later do) connect', async () => {
+		const failing = slowConnector(5, { fail: true });
+		const slow = slowConnector(40);
+		const registry = createRegistry({
+			name: 'test',
+			connections: [
+				{ name: 'pg', connector: failing, required: true },
+				{ name: 'kafka', connector: slow, required: true },
+			],
+		});
+
+		await expect(registry.connections().init()).rejects.toThrow(
+			'connect failed',
+		);
+		await Bun.sleep(60); // the slow one lands after init() gave up
+
+		expect(slow.connected).toBe(false);
+		expect(registry.connections().status()).toBe(CONNECTION_STATUS.ERROR);
+	});
+
+	test('startup fails after a failed init() and after close()', async () => {
+		const failed = createRegistry({
+			name: 'test',
+			connections: [
+				{
+					name: 'pg',
+					connector: slowConnector(1, { fail: true }),
+					required: true,
+				},
+			],
+		});
+		await expect(failed.connections().init()).rejects.toThrow();
+		expect(failed.health.startup()).toEqual({
+			code: 503,
+			body: { status: 'fail' },
+		});
+
+		const closed = createRegistry({
+			name: 'test',
+			connections: [
+				{ name: 'pg', connector: slowConnector(1), required: true },
+			],
+		});
+		await closed.connections().init();
+		expect(closed.health.startup().code).toBe(200);
+		await closed.connections().close();
+		expect(closed.health.startup().code).toBe(503);
+	});
+
+	test('concurrent init() calls connect once', async () => {
+		const slow = slowConnector(5);
+		const registry = createRegistry({
+			name: 'test',
+			connections: [{ name: 'pg', connector: slow, required: true }],
+		});
+
+		await Promise.all([
+			registry.connections().init(),
+			registry.connections().init(),
+		]);
+
+		expect(slow.connects).toBe(1);
+	});
+
+	test('a required connect that never settles fails init() after connectTimeout', async () => {
+		const hung = fakeConnector('hung', { hangConnect: true });
+		const registry = createRegistry({
+			name: 'test',
+			connections: [{ name: 'hung', connector: hung, required: true }],
+			connectTimeout: 30,
+		});
+
+		await expect(registry.connections().init()).rejects.toThrow();
+		expect(registry.connections().status()).toBe(CONNECTION_STATUS.ERROR);
+	});
+
+	test('init() after close() rejects', async () => {
+		const registry = createRegistry({
+			name: 'test',
+			connections: [
+				{ name: 'pg', connector: slowConnector(1), required: true },
+			],
+		});
+		await registry.connections().close();
+		await expect(registry.connections().init()).rejects.toThrow(
+			'init() after close()',
+		);
+	});
+});

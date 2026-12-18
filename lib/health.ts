@@ -50,8 +50,11 @@ export type Report = {
 
 export type HealthResponse<B = unknown> = { code: number; body: B };
 
-/** Where the owning registry is in its life. */
-export type Phase = 'starting' | 'ready' | 'closing';
+/**
+ * Where the owning registry is in its life. `failed`: `init()` (or `close()`)
+ * failed. `closed`: `close()` finished.
+ */
+export type Phase = 'starting' | 'ready' | 'closing' | 'failed' | 'closed';
 
 export type HealthOptions = {
 	/** ms a settled result stays fresh. Default 30_000. */
@@ -156,7 +159,7 @@ function toCheck(entry: Entry, settled: Settled | undefined): Check {
 }
 
 // 503: a required entry failed, or the registry isn't ready (still starting,
-// or shutting down). 504: nothing required failed, but a required entry has
+// failed, or shutting down / closed). 504: nothing required failed, but a required entry has
 // no result yet. 200 otherwise — `warn` is still serving.
 function codeOf(checks: Check[], phase: Phase): number {
 	const required = checks.filter((c) => c.required);
@@ -199,9 +202,10 @@ export function createHealth(config: {
 			return { code: 200, body: { status: 'pass' } };
 		},
 
-		/** `init()` has finished. */
+		/** `init()` has finished, and nothing failed or closed since. */
 		startup(): HealthResponse<{ status: Status }> {
-			const started = config.phase() !== 'starting';
+			const phase = config.phase();
+			const started = phase === 'ready' || phase === 'closing';
 			return {
 				code: started ? 200 : 503,
 				body: { status: started ? 'pass' : 'fail' },

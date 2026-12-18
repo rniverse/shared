@@ -1,11 +1,28 @@
 import { openapi } from '@elysiajs/openapi';
 import { cxt$req, runWithContext } from '@rniverse/utils/context';
+import { environment } from '@rniverse/utils/env';
 import { log } from '@rniverse/utils/logger';
 import { trace$ } from '@rniverse/utils/request';
 import { toJsonSchema } from '@valibot/to-json-schema';
-import Elysia from 'elysia';
-import type { ErrorSpec } from '../lib/error';
+import Elysia, { ElysiaCustomStatusResponse } from 'elysia';
+import { type ErrorSpec, httpStatus } from '../lib/error';
+import { summarize } from './failure';
 import { FAILURE_KEY, logger } from './middlewares/log.middleware';
+import {
+	isShuttingDown,
+	registerShutdown,
+	SHUTDOWN_TIMEOUT_MS,
+	type ShutdownHandler,
+	shutdown,
+	UNKNOWN_ERROR,
+} from './shutdown';
+
+export {
+	type RegisterShutdownOptions,
+	registerShutdown,
+	type ShutdownHandler,
+	type ShutdownInfo,
+} from './shutdown';
 
 // Generalizes the Elysia app shell every service was hand-rolling
 // identically: onError envelope, openapi docs, and the per-request
@@ -36,7 +53,22 @@ export type CreateAppOptions = {
 		VALIDATION_FAILED: ErrorSpec;
 		INTERNAL_ERROR: ErrorSpec;
 	};
+	/**
+	 * Serve the OpenAPI docs at `/openapi` (and `/openapi/json`). Default:
+	 * on, except when `NODE_ENV=production`; the `OPENAPI_ENABLED` env var
+	 * (`true` / `false`) overrides that default, and this option overrides both.
+	 */
+	openapi?: boolean;
 };
+
+/** Whether createApp mounts `/openapi`: option, then env, then NODE_ENV. */
+function __docsEnabled(option: boolean | undefined): boolean {
+	if (option !== undefined) return option;
+	const env = environment.get('OPENAPI_ENABLED')?.toLowerCase();
+	if (env === 'true') return true;
+	if (env === 'false') return false;
+	return environment.get('NODE_ENV') !== 'production';
+}
 
 export function createApp(options: CreateAppOptions) {
 	const { api, errors } = options;
@@ -46,20 +78,31 @@ export function createApp(options: CreateAppOptions) {
 		.use(logger())
 		.error({ AppError })
 		.onError(({ error, code, set }) => {
+			// `throw status(403, ...)`, Elysia's own idiom: its status and body
+			// pass through as they are.
+			if (error instanceof ElysiaCustomStatusResponse) {
+				set.status = httpStatus(Number(error.code)) ?? 500;
+				cxt$req.set(FAILURE_KEY, summarize(error));
+				return error.response;
+			}
 			const spec = __classify(error, code, errors);
 			set.status = spec.status;
 			// Not logged here: the access log writes one line per request and
 			// attaches this failure to it (warn for 4xx, error + stack for 5xx).
 			cxt$req.set(
 				FAILURE_KEY,
-				spec.status >= 500 ? error : __detail(error, code),
+				spec.status >= 500
+					? summarize(error, { stack: true })
+					: __detail(error, code),
 			);
 			return {
 				ok: false,
 				error: { code: spec.code, message: spec.message },
 			};
-		})
-		.use(
+		});
+
+	if (__docsEnabled(options.openapi)) {
+		app.use(
 			openapi({
 				mapJsonSchema: {
 					// `errorMode: 'ignore'` — transforms have no JSON Schema
@@ -69,8 +112,9 @@ export function createApp(options: CreateAppOptions) {
 						toJsonSchema(schema, { errorMode: 'ignore' }),
 				},
 			}),
-		)
-		.use(api);
+		);
+	}
+	app.use(api);
 
 	// Every request runs inside its own AsyncLocalStorage store (via `run()`,
 	// not `enterWith`), no matter whether it arrives through Bun.serve or a
@@ -94,66 +138,57 @@ export function listen(
 	return server;
 }
 
-export type RegisterShutdownOptions = {
-	/** Called once per real shutdown — close connections, flush, etc. */
-	onShutdown: (signal: string) => Promise<void>;
+export type BootOptions = {
 	/**
-	 * Give up and exit(1) if `onShutdown` hasn't settled after this many ms,
-	 * so a hung close can't keep a stopping pod alive. Default 15s.
+	 * The whole shutdown (pre-stop delay, drain and `onShutdown`) must finish
+	 * within this many ms, or the process exits 1. Default 15s.
 	 */
 	timeoutMs?: number;
+	/**
+	 * ms in-flight requests get to finish once the server stops accepting
+	 * connections; the ones still running then are cut. Default two thirds
+	 * of `timeoutMs`, leaving the rest for `onShutdown`.
+	 */
+	drainTimeoutMs?: number;
+	/**
+	 * On SIGTERM / SIGINT, keep serving this many ms before the server stops
+	 * accepting connections, so a load balancer has time to take this
+	 * instance out of rotation. Default 0. Not applied after an error.
+	 */
+	preStopDelayMs?: number;
 };
 
-const SHUTDOWN_TIMEOUT_MS = 15_000;
-const LISTENERS_ATTACHED = Symbol.for('@rniverse/shared.shutdown-listeners');
+type Server = ReturnType<typeof listen>;
 
-export function registerShutdown(options: RegisterShutdownOptions) {
-	const { onShutdown, timeoutMs = SHUTDOWN_TIMEOUT_MS } = options;
-
-	// Both listeners below can legitimately fire more than once for one real
-	// shutdown (e.g. a shell wrapping `bun run` can double-forward a signal)
-	// — this flag makes the shutdown body run at most once per process,
-	// regardless of how many times or from where it's invoked.
-	let isShuttingDown = false;
-
-	const shutdown = async (signal: string) => {
-		if (isShuttingDown) return;
-		isShuttingDown = true;
-		log.info(`Received ${signal}, starting clean shutdown...`);
-		const deadline = setTimeout(() => {
-			log.error(`Shutdown did not finish within ${timeoutMs}ms, exiting`);
-			process.exit(1);
-		}, timeoutMs);
-		deadline.unref();
-		try {
-			await onShutdown(signal);
-			log.info('Clean shutdown completed successfully');
-			process.exit(0);
-		} catch (err) {
-			log.error(err, 'Error during clean shutdown');
-			process.exit(1);
-		}
-	};
-
-	const unknownErrorListener = async (e: Error) => {
-		log.error(e, 'Server shutting down due to a critical error');
-		await shutdown('UNKNOWN_ERROR');
-	};
-
-	// Attach the process listeners once per process. A flag on globalThis,
-	// not `process.listenerCount('SIGINT') === 0`: any other library that
-	// listens for SIGINT made that check skip our wiring entirely, and a
-	// second copy of this package in node_modules would not see a module flag.
-	const flags = globalThis as { [LISTENERS_ATTACHED]?: true };
-	if (!flags[LISTENERS_ATTACHED]) {
-		flags[LISTENERS_ATTACHED] = true;
-		process.on('uncaughtException', unknownErrorListener);
-		process.on('unhandledRejection', unknownErrorListener);
-		process.on('SIGINT', () => shutdown('SIGINT'));
-		process.on('SIGTERM', () => shutdown('SIGTERM'));
+/** Stop accepting connections, then wait for in-flight requests (bounded). */
+async function __drain(
+	server: Server,
+	options: { signal: string; preStopDelayMs: number; drainTimeoutMs: number },
+): Promise<void> {
+	const { signal, preStopDelayMs, drainTimeoutMs } = options;
+	if (preStopDelayMs > 0 && signal !== UNKNOWN_ERROR) {
+		log.info(`Waiting ${preStopDelayMs}ms before closing the server`);
+		await Bun.sleep(preStopDelayMs);
 	}
-
-	return { shutdown, unknownErrorListener };
+	log.info(
+		`Server closed to new connections, draining ${server.pendingRequests} in-flight request(s)`,
+	);
+	let timer: ReturnType<typeof setTimeout> | undefined;
+	const drained = await Promise.race([
+		server.stop().then(() => true),
+		new Promise<false>((resolve) => {
+			timer = setTimeout(() => resolve(false), drainTimeoutMs);
+		}),
+	]);
+	clearTimeout(timer);
+	if (!drained) {
+		log.warn(
+			`${server.pendingRequests} request(s) still running after ${drainTimeoutMs}ms, closing them`,
+		);
+		await server.stop(true);
+	}
+	// Let the last responses' after-response hooks (the access log) run.
+	await new Promise((resolve) => setImmediate(resolve));
 }
 
 /**
@@ -163,16 +198,55 @@ export function registerShutdown(options: RegisterShutdownOptions) {
  * `import.meta.main` guard itself has to stay in the caller: `import.meta`
  * is per-module, checking it in here would only ever reflect this shared
  * module, never the repo that called it.
+ *
+ * On shutdown the server stops accepting connections and in-flight requests
+ * finish (up to `drainTimeoutMs`) before `onShutdown` runs, so connections
+ * close only once nothing uses them. A failed `init()` exits 1.
  */
 export function boot<App extends { handle: unknown }>(
 	init: () => Promise<App>,
 	serverConfig: { port: number; host: string },
-	onShutdown: (signal: string) => Promise<void>,
+	onShutdown: ShutdownHandler,
+	options: BootOptions = {},
 ): void {
-	const { unknownErrorListener } = registerShutdown({ onShutdown });
-	runWithContext(async () => init().then((app) => listen(app, serverConfig)), {
-		requestId: 'SERVER_LOG',
-	}).catch(unknownErrorListener);
+	const timeoutMs = options.timeoutMs ?? SHUTDOWN_TIMEOUT_MS;
+	const drainTimeoutMs =
+		options.drainTimeoutMs ?? Math.floor((timeoutMs * 2) / 3);
+	const preStopDelayMs = options.preStopDelayMs ?? 0;
+	let server: Server | undefined;
+
+	registerShutdown({
+		timeoutMs,
+		onShutdown: async (signal, info) => {
+			const running = server;
+			server = undefined;
+			if (running) {
+				await __drain(running, { signal, preStopDelayMs, drainTimeoutMs });
+			}
+			await onShutdown(signal, info);
+		},
+	});
+
+	runWithContext(
+		async () => {
+			const app = await init();
+			// A signal during init(): shutting down already, don't start serving.
+			if (isShuttingDown()) {
+				log.warn('Shutdown started during startup, not listening');
+				return;
+			}
+			server = listen(app, serverConfig);
+		},
+		{ requestId: 'SERVER_LOG' },
+	).catch((error: unknown) => {
+		if (isShuttingDown()) {
+			// e.g. close() interrupted init(): the running shutdown decides.
+			log.warn({ err: summarize(error) }, 'Startup stopped by the shutdown');
+			return;
+		}
+		log.error({ err: summarize(error, { stack: true }) }, 'Startup failed');
+		return shutdown(UNKNOWN_ERROR, error);
+	});
 }
 
 type ErrorBody = { status: number; code: string; message: string };
@@ -189,7 +263,7 @@ function __classify(
 ): ErrorBody {
 	if (error instanceof errors.AppError) {
 		return {
-			status: error.status_code,
+			status: httpStatus(error.status_code) ?? errors.INTERNAL_ERROR.status,
 			code: error.code,
 			message: error.message,
 		};
@@ -200,8 +274,14 @@ function __classify(
 	return errors.INTERNAL_ERROR;
 }
 
-/** What to log for a rejected request: the validation messages when there are some. */
+/**
+ * What to log for a rejected request: the validation messages when there are
+ * some, else a summary (never an AppError's `details`).
+ */
 function __detail(error: unknown, code: unknown): unknown {
-	if (code !== 'VALIDATION') return error;
-	return (error as { all?: { message: string }[] }).all?.map((e) => e.message);
+	if (code === 'VALIDATION') {
+		const all = (error as { all?: { message: string }[] }).all;
+		if (all) return all.map((e) => e.message);
+	}
+	return summarize(error);
 }

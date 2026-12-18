@@ -17,8 +17,10 @@ export type AuthErrors = {
 // The header is declared (so it shows in the OpenAPI docs) but not validated
 // here: a missing or malformed token is an auth failure (401 through
 // `errors`), not a 422 validation error. `verifier.bearer` parses the scheme.
+// A loose object: a strict one strips every other header from `headers` on
+// a guarded route (idempotency keys, tracing headers...).
 export const schema$auth = {
-	header: t.object({ authorization: t.optional(t.string()) }),
+	header: t.looseObject({ authorization: t.optional(t.string()) }),
 };
 
 /**
@@ -58,7 +60,9 @@ export function auth<P extends { sub: string }>(
 		});
 
 	// Built only when the verifier can do strict checks; a route that uses
-	// `strict` without one is a setup error, caught at startup.
+	// `strict` without one is a setup error, caught at startup. `ctx.user` is
+	// reused only when `base` verified it (the verifier knows its own
+	// payloads); anything else falls back to verifying the token.
 	const strict = verifier.strict
 		? new Elysia({ name: 'auth-guard-strict' })
 				.guard({ as: 'scoped', headers: schema$auth.header })
