@@ -2,7 +2,8 @@ import { afterEach, describe, expect, spyOn, test } from 'bun:test';
 import { createApp } from '@elysia/bootstrap';
 import { createErrorEnum } from '@lib/error';
 import { log } from '@rniverse/utils/logger';
-import Elysia, { status } from 'elysia';
+import Elysia, { status, t } from 'elysia';
+import * as v from 'valibot';
 
 const enums = createErrorEnum([
 	['NOT_FOUND', 'Not found', 404],
@@ -40,6 +41,28 @@ const api = new Elysia()
 	.get('/raw-404', () => new Response('gone', { status: 404 }))
 	.get('/throw-status', () => {
 		throw status(403, 'nope');
+	})
+	.post('/signup', ({ body }) => body, {
+		body: v.object({
+			email: v.pipe(v.string(), v.email()),
+			password: v.pipe(v.string(), v.regex(/^\S+$/)),
+			profile: v.object({ age: v.number() }),
+			tags: v.optional(v.record(v.string(), v.number())),
+		}),
+	})
+	.post('/signup-typebox', ({ body }) => body, {
+		body: t.Object({
+			email: t.String({ format: 'email' }),
+			age: t.Number(),
+			tags: t.Optional(t.Record(t.String(), t.Number())),
+		}),
+	});
+
+const __post = (path: string, body: string) =>
+	new Request(`http://localhost${path}`, {
+		method: 'POST',
+		headers: { 'content-type': 'application/json' },
+		body,
 	});
 
 // onAfterResponse runs after handle() resolves; wait for the access line.
@@ -151,5 +174,85 @@ describe('createApp — one log line per failed request', () => {
 		const [fields] = error.mock.calls[0] as [{ err: Error }];
 		expect(fields.err.message).toBe('unexpected');
 		expect(warn).not.toHaveBeenCalled();
+	});
+
+	test('a 422 logs where and which rule failed, never the submitted values', async () => {
+		const warn = spyOn(log, 'warn');
+		const app = createApp({ api, errors });
+
+		const res = await app.handle(
+			__post(
+				'/signup',
+				JSON.stringify({
+					email: 'alice.secret@corp',
+					password: 'hunter 2',
+					profile: { age: 'forty-two' },
+					tags: { 'bob.private@corp': 'x' },
+				}),
+			),
+		);
+		await __settle(warn);
+
+		expect(res.status).toBe(422);
+		expect(warn.mock.calls.at(0)?.at(0)).toEqual({
+			reason: {
+				type: 'ValidationError',
+				on: 'body',
+				issues: [
+					{ path: 'email', type: 'email' },
+					{ path: 'password', type: 'regex', expected: '/^\\S+$/' },
+					{ path: 'profile.age', type: 'number', expected: 'number' },
+					{ path: 'tags.*', type: 'number', expected: 'number' },
+				],
+			},
+		});
+		const logged = JSON.stringify(warn.mock.calls);
+		expect(logged).not.toContain('alice.secret');
+		expect(logged).not.toContain('hunter 2');
+		expect(logged).not.toContain('forty-two');
+		expect(logged).not.toContain('bob.private');
+	});
+
+	test('a 422 from a TypeBox schema logs paths and rules, never the values', async () => {
+		const warn = spyOn(log, 'warn');
+		const app = createApp({ api, errors });
+
+		const res = await app.handle(
+			__post(
+				'/signup-typebox',
+				JSON.stringify({
+					email: 'alice.secret@corp',
+					age: 'forty-two',
+					tags: { 'bob.private@corp': 'x' },
+				}),
+			),
+		);
+		await __settle(warn);
+
+		expect(res.status).toBe(422);
+		const [fields] = warn.mock.calls[0] as [
+			{ reason: { on: string; issues: { path: string }[] } },
+		];
+		expect(fields.reason.on).toBe('body');
+		expect(fields.reason.issues.map((i) => i.path)).toContain('/email');
+		expect(fields.reason.issues.map((i) => i.path)).toContain('/age');
+		const logged = JSON.stringify(warn.mock.calls);
+		expect(logged).not.toContain('alice.secret');
+		expect(logged).not.toContain('forty-two');
+		expect(logged).not.toContain('bob.private');
+	});
+
+	test('a malformed body logs no part of it', async () => {
+		const warn = spyOn(log, 'warn');
+		const app = createApp({ api, errors });
+
+		const res = await app.handle(
+			__post('/signup', '{"password": hunter2secret}'),
+		);
+		await __settle(warn);
+
+		expect(res.status).toBe(422);
+		expect(__completed(warn)).toHaveLength(1);
+		expect(JSON.stringify(warn.mock.calls)).not.toContain('hunter2secret');
 	});
 });

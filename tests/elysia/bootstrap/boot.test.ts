@@ -9,20 +9,66 @@ import {
 } from 'bun:test';
 import { boot, registerShutdown } from '@elysia/bootstrap';
 import { __resetShutdown } from '@elysia/shutdown';
+import { createRegistry } from '@lib/registry';
 import { cxt$req } from '@rniverse/utils/context';
+import { log } from '@rniverse/utils/logger';
 
-const settle = () => new Promise((resolve) => setTimeout(resolve, 20));
+type Server = ReturnType<typeof Bun.serve>;
+
+/** A promise and the function that settles it. */
+function deferred<T = void>() {
+	let resolve!: (value: T) => void;
+	const promise = new Promise<T>((r) => {
+		resolve = r;
+	});
+	return { promise, resolve };
+}
+
+/** `process.exit` mocked; `exited` resolves with the first code. */
+function mockExit() {
+	const done = deferred<number>();
+	const exit = spyOn(process, 'exit').mockImplementation(((code: number) => {
+		done.resolve(code);
+	}) as never);
+	return { exit, exited: done.promise };
+}
+
+/** Resolves once `log.info` writes a line containing `text`. */
+function logged(text: string): Promise<void> {
+	const seen = deferred();
+	const info = log.info.bind(log);
+	spyOn(log, 'info').mockImplementation(((...args: unknown[]) => {
+		if (args.some((arg) => String(arg).includes(text))) seen.resolve();
+		return (info as (...a: unknown[]) => void)(...args);
+	}) as never);
+	return seen.promise;
+}
+
+const restore = () => {
+	__resetShutdown();
+	(Bun.serve as any).mockRestore?.();
+	(process.exit as any).mockRestore?.();
+	(log.info as any).mockRestore?.();
+};
 
 describe('boot', () => {
-	beforeEach(() => __resetShutdown());
-	afterEach(() => {
-		__resetShutdown();
-		(Bun.serve as any).mockRestore?.();
-		(process.exit as any).mockRestore?.();
-	});
+	beforeEach(restore);
+	afterEach(restore);
+
+	/** Bun.serve mocked; `served` resolves with its config once boot listens. */
+	function mockServe() {
+		const done = deferred<Parameters<typeof Bun.serve>[0]>();
+		const serve = spyOn(Bun, 'serve').mockImplementation(((
+			config: Parameters<typeof Bun.serve>[0],
+		) => {
+			done.resolve(config);
+			return { hostname: 'h', port: 1 };
+		}) as never);
+		return { serve, served: done.promise };
+	}
 
 	test('runs init() inside a request context seeded with requestId "SERVER_LOG"', async () => {
-		spyOn(Bun, 'serve').mockReturnValue({} as any);
+		const { served } = mockServe();
 		let seenRequestId: string | undefined;
 
 		const init = mock(async () => {
@@ -31,30 +77,27 @@ describe('boot', () => {
 		});
 
 		boot(init, { port: 0, host: 'localhost' }, async () => {});
-		// boot() is fire-and-forget (no returned promise) — wait for the
-		// microtask chain (init -> listen) to actually run.
-		await settle();
+		await served;
 
 		expect(seenRequestId).toBe('SERVER_LOG');
 	});
 
 	test('calls listen() with the app init() resolved and the given server config', async () => {
-		const serve = spyOn(Bun, 'serve').mockReturnValue({} as any);
+		const { serve, served } = mockServe();
 		const handle = () => new Response('ok');
 		const init = mock(async () => ({ handle }));
 
 		boot(init, { port: 5555, host: '0.0.0.0' }, async () => {});
-		await settle();
+		const config = await served;
 
 		expect(serve).toHaveBeenCalledTimes(1);
-		const [config] = serve.mock.calls[0]!;
 		expect(config.port).toBe(5555);
 		expect(config.hostname).toBe('0.0.0.0');
 		expect(config.fetch).toBe(handle);
 	});
 
 	test('a rejected init() runs onShutdown and exits 1', async () => {
-		const exit = spyOn(process, 'exit').mockImplementation((() => {}) as any);
+		const { exit, exited } = mockExit();
 		const onShutdown = mock(async () => {});
 		const failure = new Error('startup failed');
 		const init = mock(async () => {
@@ -62,48 +105,79 @@ describe('boot', () => {
 		});
 
 		boot(init, { port: 0, host: 'localhost' }, onShutdown);
-		await settle();
 
+		expect(await exited).toBe(1);
 		expect(onShutdown).toHaveBeenCalledWith('UNKNOWN_ERROR', {
 			error: failure,
 		});
 		expect(exit).toHaveBeenCalledTimes(1);
-		expect(exit).toHaveBeenCalledWith(1);
 	});
 
 	test('a shutdown during init() never starts the server', async () => {
-		const exit = spyOn(process, 'exit').mockImplementation((() => {}) as any);
-		const serve = spyOn(Bun, 'serve').mockReturnValue({} as any);
+		const { exited } = mockExit();
+		const { serve } = mockServe();
+		const initRan = deferred();
+		const gate = deferred();
+		const finished = deferred();
 		const init = mock(async () => {
-			await Bun.sleep(30);
+			initRan.resolve();
+			await gate.promise;
+			queueMicrotask(finished.resolve);
 			return { handle: () => new Response('ok') };
 		});
 
 		boot(init, { port: 0, host: 'localhost' }, async () => {});
+		await initRan.promise;
 		await registerShutdown({ onShutdown: async () => {} }).shutdown('SIGTERM');
-		await Bun.sleep(60);
+		gate.resolve();
+		await finished.promise;
+		await new Promise((resolve) => setImmediate(resolve));
 
 		expect(serve).not.toHaveBeenCalled();
-		expect(exit).toHaveBeenCalledWith(0);
+		expect(await exited).toBe(0);
+	});
+
+	test('budgets that leave onShutdown no time throw at boot', () => {
+		const init = async () => ({ handle: () => new Response('ok') });
+		const run = (options: Parameters<typeof boot>[3]) => () =>
+			boot(init, { port: 0, host: 'localhost' }, async () => {}, options);
+
+		expect(run({ timeoutMs: 1_000, preStopDelayMs: 1_000 })).toThrow(
+			'preStopDelayMs (1000) must be less than timeoutMs (1000)',
+		);
+		expect(
+			run({ timeoutMs: 1_000, preStopDelayMs: 400, drainTimeoutMs: 600 }),
+		).toThrow('must be less than timeoutMs (1000)');
+		expect(run({ timeoutMs: 0 })).toThrow('timeoutMs must be more than 0');
+		expect(run({ timeoutMs: Number.NaN })).toThrow('timeoutMs must be');
+		expect(run({ timeoutMs: 2 ** 31 })).toThrow('timeoutMs must be');
+		expect(run({ preStopDelayMs: -1 })).toThrow('preStopDelayMs must be');
+		expect(run({ drainTimeoutMs: Number.POSITIVE_INFINITY })).toThrow(
+			'drainTimeoutMs must be',
+		);
 	});
 });
 
 // A real server on a free port: boot must stop accepting connections, let
 // the in-flight request finish, and only then run onShutdown.
 describe('boot — draining on shutdown', () => {
-	beforeEach(() => __resetShutdown());
-	afterEach(() => {
-		__resetShutdown();
-		(Bun.serve as any).mockRestore?.();
-		(process.exit as any).mockRestore?.();
-	});
+	beforeEach(restore);
+	afterEach(restore);
 
 	async function start(
 		route: (req: Request) => Promise<Response>,
 		options: Parameters<typeof boot>[3] = {},
 	) {
-		const exit = spyOn(process, 'exit').mockImplementation((() => {}) as any);
-		const serve = spyOn(Bun, 'serve'); // calls through to the real one
+		const { exit, exited } = mockExit();
+		const real = Bun.serve.bind(Bun);
+		const listening = deferred<Server>();
+		spyOn(Bun, 'serve').mockImplementation(((
+			config: Parameters<typeof Bun.serve>[0],
+		) => {
+			const server = real(config);
+			listening.resolve(server);
+			return server;
+		}) as never);
 		const events: string[] = [];
 		boot(
 			async () => ({ handle: route }),
@@ -113,16 +187,18 @@ describe('boot — draining on shutdown', () => {
 			},
 			options,
 		);
-		await settle();
-		const server = serve.mock.results[0]?.value as ReturnType<typeof Bun.serve>;
+		const server = await listening.promise;
 		const url = `http://127.0.0.1:${server.port}/`;
 		const { shutdown } = registerShutdown({ onShutdown: async () => {} });
-		return { exit, events, url, shutdown, server };
+		return { exit, exited, events, url, shutdown, server };
 	}
 
 	test('an in-flight request finishes before onShutdown runs; new connections are refused', async () => {
-		const { exit, events, url, shutdown } = await start(async () => {
-			await Bun.sleep(150);
+		const entered = deferred();
+		const release = deferred();
+		const { exited, events, url, shutdown } = await start(async () => {
+			entered.resolve();
+			await release.promise;
 			events.push('handled');
 			return new Response('done');
 		});
@@ -131,21 +207,25 @@ describe('boot — draining on shutdown', () => {
 			status: res.status,
 			body: await res.text(),
 		}));
-		await Bun.sleep(30);
+		await entered.promise;
+		const closed = logged('Server closed to new connections');
 		const stopping = shutdown('SIGTERM');
-		await Bun.sleep(10);
+		await closed;
 
 		await expect(fetch(url)).rejects.toThrow();
+		release.resolve();
 		expect(await inflight).toEqual({ status: 200, body: 'done' });
 		await stopping;
 		expect(events).toEqual(['handled', 'onShutdown']);
-		expect(exit).toHaveBeenCalledWith(0);
+		expect(await exited).toBe(0);
 	});
 
 	test('a request still running at drainTimeoutMs is cut, then onShutdown runs', async () => {
-		const { exit, events, url, shutdown } = await start(
+		const entered = deferred();
+		const { exited, events, url, shutdown } = await start(
 			async () => {
-				await Bun.sleep(2_000);
+				entered.resolve();
+				await new Promise(() => {}); // never answers
 				return new Response('too late');
 			},
 			{ drainTimeoutMs: 50 },
@@ -155,27 +235,68 @@ describe('boot — draining on shutdown', () => {
 			() => 'answered',
 			() => 'cut',
 		);
-		await Bun.sleep(30);
-		const started = Date.now();
+		await entered.promise;
 		await shutdown('SIGTERM');
 
-		expect(Date.now() - started).toBeLessThan(1_000);
 		expect(events).toEqual(['onShutdown']);
 		expect(await inflight).toBe('cut');
-		expect(exit).toHaveBeenCalledWith(0);
+		expect(await exited).toBe(0);
 	});
 
 	test('preStopDelayMs keeps serving new requests for a while after SIGTERM', async () => {
 		const { url, shutdown } = await start(async () => new Response('ok'), {
-			preStopDelayMs: 100,
+			preStopDelayMs: 300,
 		});
 
+		const waiting = logged('before closing the server');
 		const stopping = shutdown('SIGTERM');
-		await Bun.sleep(30);
+		await waiting;
 		const res = await fetch(url);
 		expect(res.status).toBe(200);
 		await stopping;
 		await expect(fetch(url)).rejects.toThrow();
+	});
+
+	test('readiness answers 503 from the signal on, during the pre-stop delay', async () => {
+		const registry = createRegistry({ name: 'svc', connections: [] });
+		await registry.connections().init();
+		const { url, shutdown } = await start(
+			async () => {
+				const { code } = await registry.health.ready();
+				return new Response(null, { status: code });
+			},
+			{ preStopDelayMs: 300 },
+		);
+		expect((await fetch(url)).status).toBe(200);
+
+		const waiting = logged('before closing the server');
+		const stopping = shutdown('SIGTERM');
+		await waiting;
+		expect((await fetch(url)).status).toBe(503);
+		expect(registry.connections().status()).toBe('ready');
+		await stopping;
+	});
+
+	test('by default the drain leaves half of what the pre-stop delay leaves to onShutdown', async () => {
+		const entered = deferred();
+		const { exited, events, url, shutdown } = await start(
+			async () => {
+				entered.resolve();
+				await new Promise(() => {}); // never answers
+				return new Response('too late');
+			},
+			{ timeoutMs: 600, preStopDelayMs: 300 },
+		);
+
+		void fetch(url).catch(() => {});
+		await entered.promise;
+		const started = Date.now();
+		await shutdown('SIGTERM');
+
+		// 300ms delay + 150ms drain, well inside the 600ms deadline.
+		expect(Date.now() - started).toBeLessThan(600);
+		expect(events).toEqual(['onShutdown']);
+		expect(await exited).toBe(0);
 	});
 });
 

@@ -413,7 +413,7 @@ export function boot<App extends { handle: unknown }>(
   onShutdown: (signal: string, info: { error?: unknown }) => Promise<void> | void,
   options?: {
     timeoutMs?: number;      // whole shutdown; default 15_000
-    drainTimeoutMs?: number; // in-flight requests; default 2/3 of timeoutMs
+    drainTimeoutMs?: number; // in-flight requests; default (timeoutMs - preStopDelayMs) / 2
     preStopDelayMs?: number; // keep serving after SIGTERM/SIGINT; default 0
   },
 ): void
@@ -434,6 +434,18 @@ calling repo's.
   connections, in-flight requests finish. After `drainTimeoutMs` the ones
   still running are cut (`server.stop(true)`). Only then does `onShutdown`
   run, so connections close once nothing uses them.
+- **Budgets checked at boot.** Each of the three is 0 to 2^31 - 1 ms, and
+  `preStopDelayMs + drainTimeoutMs < timeoutMs`, or `boot` throws: the
+  rest of `timeoutMs` is `onShutdown`'s. The default drain is half of what
+  the delay leaves, so `onShutdown` gets the other half.
+- **Readiness 503 from the signal on.** The shutdown sets a process-wide
+  flag (`isShuttingDown()`, exported from `@rniverse/shared` and
+  `@rniverse/shared/elysia`) before the pre-stop delay; every registry's
+  readiness reads it, so a load balancer stops routing during the delay.
+  Services check it before starting work that would outlive the shutdown.
+- **A second signal forces exit 1.** SIGINT / SIGTERM at least 1 s after
+  the shutdown started exits 1 at once; sooner, it is taken as the same
+  signal delivered twice (Ctrl+C reaching both `bun run` and the script).
 - A signal while `init()` is still running: the server is never started.
 
 A service that calls `listen` + `registerShutdown` itself, rather than

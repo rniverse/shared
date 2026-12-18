@@ -7,15 +7,16 @@ import {
 	spyOn,
 	test,
 } from 'bun:test';
-import { registerShutdown } from '@elysia/bootstrap';
+import { isShuttingDown, registerShutdown } from '@elysia/bootstrap';
 import { __resetShutdown } from '@elysia/shutdown';
+import { isShuttingDown as fromRoot } from '../../../index';
 
 const BOOTSTRAP = `${import.meta.dir}/../../../elysia/bootstrap.ts`;
 
 /** Run `script` in a fresh bun; resolve its exit code and output. */
 async function spawn(
 	script: string,
-	options: { signalOn?: string; signal?: NodeJS.Signals } = {},
+	options: { signalOn?: string; signal?: NodeJS.Signals; twice?: boolean } = {},
 ) {
 	const proc = Bun.spawn(['bun', '-e', script], {
 		stdout: 'pipe',
@@ -32,6 +33,16 @@ async function spawn(
 			out += decoder.decode(value);
 		}
 		proc.kill(options.signal ?? 'SIGINT');
+		if (options.twice) {
+			// Again once the shutdown is under way, as a terminal's Ctrl+C
+			// does when it reaches both a wrapper and the script.
+			while (!out.includes('starting clean shutdown')) {
+				const { value, done } = await reader.read();
+				if (done) break;
+				out += decoder.decode(value);
+			}
+			proc.kill(options.signal ?? 'SIGINT');
+		}
 	}
 	for (;;) {
 		const { value, done } = await reader.read();
@@ -123,6 +134,43 @@ describe('registerShutdown', () => {
 		expect(exit).toHaveBeenCalledWith(1);
 	});
 
+	test('isShuttingDown() turns true as the shutdown starts, before any handler', async () => {
+		spyOn(process, 'exit').mockImplementation((() => {}) as any);
+		let seen: boolean | undefined;
+		const { shutdown } = registerShutdown({
+			onShutdown: async () => {
+				seen = fromRoot();
+			},
+		});
+
+		expect(isShuttingDown()).toBe(false);
+		const running = shutdown('SIGTERM');
+		expect(isShuttingDown()).toBe(true);
+		await running;
+		expect(seen).toBe(true);
+		expect(fromRoot).toBe(isShuttingDown);
+	});
+
+	test('a timeoutMs no timer can hold throws at registration', () => {
+		const onShutdown = async () => {};
+		for (const timeoutMs of [Number.NaN, -1, 2 ** 31, Infinity]) {
+			expect(() => registerShutdown({ onShutdown, timeoutMs })).toThrow(
+				'timeoutMs must be',
+			);
+		}
+	});
+
+	test('the process listeners are attached once, and detached by the test reset', () => {
+		const before = process.listenerCount('SIGTERM');
+		registerShutdown({ onShutdown: async () => {} });
+		registerShutdown({ onShutdown: async () => {} });
+		expect(process.listenerCount('SIGTERM')).toBe(before + 1);
+		expect(process.listenerCount('uncaughtException')).toBeGreaterThan(0);
+
+		__resetShutdown();
+		expect(process.listenerCount('SIGTERM')).toBe(before);
+	});
+
 	test('a hung onShutdown exits 1 at the deadline', async () => {
 		const exit = spyOn(process, 'exit').mockImplementation((() => {}) as any);
 		const { shutdown } = registerShutdown({
@@ -193,6 +241,72 @@ describe('registerShutdown — real process (subprocess)', () => {
 
 		expect(out).toContain('FIRST');
 		expect(out).toContain('SECOND');
+		expect(code).toBe(0);
+	});
+
+	test('a second signal during the pre-stop delay exits 1 at once', async () => {
+		const proc = Bun.spawn(
+			[
+				'bun',
+				'-e',
+				`
+				import { boot } from '${BOOTSTRAP}';
+				boot(
+					async () => ({ handle: () => new Response('ok') }),
+					{ port: 0, host: '127.0.0.1' },
+					async () => console.log('CLOSED'),
+					{ timeoutMs: 20_000, preStopDelayMs: 10_000 },
+				);
+				`,
+			],
+			{
+				stdout: 'pipe',
+				stderr: 'pipe',
+				env: { ...process.env, NODE_ENV: 'test' },
+			},
+		);
+		const reader = proc.stdout.getReader();
+		const decoder = new TextDecoder();
+		let out = '';
+		const until = async (text: string) => {
+			while (!out.includes(text)) {
+				const { value, done } = await reader.read();
+				if (done) break;
+				out += decoder.decode(value);
+			}
+		};
+		await until('Elysia is running');
+		proc.kill('SIGTERM');
+		await until('before closing the server');
+		await Bun.sleep(1_100); // past FORCE_AFTER_MS: a second, deliberate signal
+		const sent = Date.now();
+		proc.kill('SIGTERM');
+		const code = await proc.exited;
+		await until('\u0000'); // drain the rest
+
+		expect(code).toBe(1);
+		expect(Date.now() - sent).toBeLessThan(2_000);
+		expect(out).toContain('again, exiting now');
+		expect(out).not.toContain('CLOSED');
+	});
+
+	test('the same signal delivered twice within a moment still shuts down cleanly', async () => {
+		const { code, out } = await spawn(
+			`
+			import { registerShutdown } from '${BOOTSTRAP}';
+			registerShutdown({
+				onShutdown: async () => {
+					await new Promise((r) => setTimeout(r, 300));
+					console.log('CLOSED');
+				},
+			});
+			setInterval(() => {}, 1000);
+			console.log('READY');
+			`,
+			{ signalOn: 'READY', signal: 'SIGINT', twice: true },
+		);
+
+		expect(out).toContain('CLOSED');
 		expect(code).toBe(0);
 	});
 

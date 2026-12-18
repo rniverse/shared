@@ -58,13 +58,6 @@ const REQUIRED_CLAIMS = ['exp', 'sub'];
 const BEARER = /^bearer\s+(\S+)\s*$/i;
 
 /**
- * Payloads this module verified itself. `verify({ user })` skips the
- * signature check only for one of these, so a payload built anywhere else
- * (or a `ctx.user` some other plugin set) is never taken as verified.
- */
-const VERIFIED = new WeakSet<object>();
-
-/**
  * What jose leaves to the caller: `sub` is a non-empty string (it becomes the
  * user id on logs and on `x-user-id`), and `iat`, when present, is not in the
  * future (jose checks that only together with `maxTokenAge`).
@@ -91,6 +84,12 @@ export function createAuth<P extends { sub: string }>(options: AuthOptions<P>) {
 		typ,
 		clockTolerance = CLOCK_TOLERANCE_SEC,
 	} = options;
+
+	// Payloads this verifier verified itself. `verify({ user })` skips the
+	// signature check only for one of these, so a payload built anywhere else,
+	// a `ctx.user` some other plugin set, or one another verifier accepted
+	// (another audience, issuer or key) is never taken as verified here.
+	const VERIFIED = new WeakSet<object>();
 
 	// `algorithms` is pinned so a tampered header can't switch to a weaker alg.
 	const rules = {
@@ -123,9 +122,9 @@ export function createAuth<P extends { sub: string }>(options: AuthOptions<P>) {
 
 		/**
 		 * Signature, expiry, issuer and claims — and, when `strict`, the
-		 * `check`. Pass `user` (a payload an earlier `verify` of this module
-		 * returned) to run only the strict check; any other `user` is ignored
-		 * and the `token` is verified instead.
+		 * `check`. Pass `user` (a payload an earlier `verify` of this same
+		 * verifier returned) to run only the strict check; any other `user` is
+		 * ignored and the `token` is verified instead.
 		 */
 		async verify(input: {
 			token?: string;

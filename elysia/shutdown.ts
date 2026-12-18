@@ -1,5 +1,8 @@
 import { log } from '@rniverse/utils/logger';
+import { __markShuttingDown, isShuttingDown } from '../lib/lifecycle';
 import { summarize } from './failure';
+
+export { isShuttingDown };
 
 // One shutdown per process. Every `registerShutdown()` call adds its handler
 // to one list; a signal, an uncaught error or a failed boot runs that list
@@ -25,7 +28,7 @@ export type RegisterShutdownOptions = {
 	 * Give up and exit(1) if the shutdown hasn't finished after this many
 	 * ms, so a hung close can't keep a stopping pod alive. One deadline
 	 * covers the whole shutdown: with several registrations the largest
-	 * wins. Default 15s.
+	 * wins. Default 15s; at most 2^31 - 1 (setTimeout's limit).
 	 */
 	timeoutMs?: number;
 };
@@ -33,6 +36,24 @@ export type RegisterShutdownOptions = {
 /** The signal string handlers get for an uncaught error or a failed boot. */
 export const UNKNOWN_ERROR = 'UNKNOWN_ERROR';
 export const SHUTDOWN_TIMEOUT_MS = 15_000;
+/** The largest delay setTimeout honours; a longer one fires at once. */
+export const MAX_TIMER_MS = 2_147_483_647;
+/**
+ * A signal this long after the shutdown started forces exit 1 at once
+ * (a second Ctrl+C). Sooner, it is taken as the same signal delivered twice
+ * (a terminal's Ctrl+C reaches both `bun run` and the script it forwards to).
+ */
+export const FORCE_AFTER_MS = 1_000;
+
+/** Throw unless `value` is a usable timer delay: finite, 0 to 2^31 - 1 ms. */
+export function checkMs(name: string, value: number): number {
+	if (!Number.isFinite(value) || value < 0 || value > MAX_TIMER_MS) {
+		throw new RangeError(
+			`${name} must be a number of ms from 0 to ${MAX_TIMER_MS}, got ${value}`,
+		);
+	}
+	return value;
+}
 
 type State = {
 	handlers: { onShutdown: ShutdownHandler; timeoutMs: number }[];
@@ -40,7 +61,11 @@ type State = {
 	/** Exit 1 at the end: an error started or joined the shutdown. */
 	failed: boolean;
 	deadline?: ReturnType<typeof setTimeout>;
+	/** When the running shutdown started (Date.now()). */
+	startedAt?: number;
 	listening: boolean;
+	/** The process listeners attached, so tests can detach them. */
+	listeners?: [string, (arg: unknown) => void][];
 };
 
 // On globalThis, not in a module variable: a second copy of this package in
@@ -52,9 +77,6 @@ const __state = (): State => {
 	scope[STATE] ??= { handlers: [], failed: false, listening: false };
 	return scope[STATE];
 };
-
-/** Whether a shutdown has started in this process. */
-export const isShuttingDown = (): boolean => __state().running !== undefined;
 
 const __run = async (signal: string, error: unknown): Promise<void> => {
 	const state = __state();
@@ -109,8 +131,30 @@ export function shutdown(signal: string, error?: unknown): Promise<void> {
 		// the shutdown below gets a turn, and must not end it with 0.
 		process.exitCode = 1;
 	}
-	state.running ??= __run(signal, error);
+	if (!state.running) {
+		// Before anything else runs: readiness answers 503 from here on.
+		__markShuttingDown(true);
+		state.startedAt = Date.now();
+		state.running = __run(signal, error);
+	}
 	return state.running;
+}
+
+/**
+ * For SIGINT / SIGTERM. The first starts the shutdown; another one at least
+ * `FORCE_AFTER_MS` later exits 1 at once, without waiting for the pre-stop
+ * delay, the drain or the handlers.
+ */
+function signalListener(signal: string): void {
+	const state = __state();
+	if (state.running && state.startedAt !== undefined) {
+		if (Date.now() - state.startedAt < FORCE_AFTER_MS) return;
+		process.exitCode = 1;
+		log.error(`Received ${signal} again, exiting now without a clean shutdown`);
+		process.exit(1);
+		return;
+	}
+	void shutdown(signal);
 }
 
 /** For `uncaughtException` / `unhandledRejection`: log, then shut down with exit 1. */
@@ -124,6 +168,7 @@ export async function unknownErrorListener(error: unknown): Promise<void> {
 
 export function registerShutdown(options: RegisterShutdownOptions) {
 	const { onShutdown, timeoutMs = SHUTDOWN_TIMEOUT_MS } = options;
+	checkMs('timeoutMs', timeoutMs);
 	const state = __state();
 	state.handlers.push({ onShutdown, timeoutMs });
 
@@ -132,10 +177,15 @@ export function registerShutdown(options: RegisterShutdownOptions) {
 	// for SIGINT made that check skip our wiring entirely.
 	if (!state.listening) {
 		state.listening = true;
-		process.on('uncaughtException', unknownErrorListener);
-		process.on('unhandledRejection', unknownErrorListener);
-		process.on('SIGINT', () => void shutdown('SIGINT'));
-		process.on('SIGTERM', () => void shutdown('SIGTERM'));
+		state.listeners = [
+			['uncaughtException', unknownErrorListener],
+			['unhandledRejection', unknownErrorListener],
+			['SIGINT', () => signalListener('SIGINT')],
+			['SIGTERM', () => signalListener('SIGTERM')],
+		];
+		for (const [event, listener] of state.listeners) {
+			process.on(event, listener);
+		}
 	}
 
 	return {
@@ -146,15 +196,23 @@ export function registerShutdown(options: RegisterShutdownOptions) {
 }
 
 /**
- * Tests only: forget every handler and any shutdown that ran, so one test
- * file can trigger several. The process listeners stay attached.
+ * Tests only: forget every handler and any shutdown that ran, and detach the
+ * process listeners, so one test file can trigger several shutdowns without
+ * leaving listeners on the test runner's process.
  */
 export function __resetShutdown(): void {
 	const state = __state();
 	clearTimeout(state.deadline);
+	for (const [event, listener] of state.listeners ?? []) {
+		process.off(event, listener);
+	}
+	state.listeners = undefined;
+	state.listening = false;
 	state.handlers = [];
 	state.running = undefined;
+	state.startedAt = undefined;
 	state.failed = false;
 	state.deadline = undefined;
+	__markShuttingDown(false);
 	process.exitCode = 0;
 }

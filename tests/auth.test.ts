@@ -168,6 +168,34 @@ describe('lib/auth — strict', () => {
 		).toEqual({ ok: false, error: 'invalid' });
 	});
 
+	test("a user another verifier verified is not trusted: this one's audience decides", async () => {
+		const a = createAuth<Payload>({
+			source: { key: publicPEM },
+			issuer: ISSUER,
+			audience: 'svc-a',
+		});
+		const b = createAuth<Payload>({
+			source: { key: publicPEM },
+			issuer: ISSUER,
+			audience: 'svc-b',
+			check: async () => false,
+		});
+		const token = await new jose.SignJWT(user)
+			.setProtectedHeader({ alg: 'RS256' })
+			.setIssuedAt()
+			.setIssuer(ISSUER)
+			.setAudience('svc-a')
+			.setExpirationTime('5m')
+			.sign(privateKey);
+		const byA = await a.verify({ token });
+		if (!byA.ok) throw new Error('setup: token should verify for svc-a');
+
+		expect(await b.verify({ user: byA.data, token, strict: true })).toEqual({
+			ok: false,
+			error: 'invalid',
+		});
+	});
+
 	test('strict without a check throws', async () => {
 		const v = createAuth<Payload>({
 			source: { key: publicPEM },

@@ -11,7 +11,7 @@ enum, and the Elysia app shell with its process lifecycle. Built on
 | `@rniverse/shared/health` | `createHealth`: live / startup / ready / details signals |
 | `@rniverse/shared/auth` | `createAuth`: RS256 access-token verification (PEM key or JWKS) |
 | `@rniverse/shared/error` | `createErrorEnum`, `AppError`, `reasonOf`, `httpStatus` |
-| `@rniverse/shared/elysia` | `Elysia`, `cors`, `createApp`, `listen`, `boot`, `registerShutdown`, `middleware.{log,auth}`, `plugin.health` |
+| `@rniverse/shared/elysia` | `Elysia`, `cors`, `createApp`, `listen`, `boot`, `registerShutdown`, `isShuttingDown`, `middleware.{log,auth}`, `plugin.health` |
 
 Consumers import `dist/` (built with `bun run build`), never the sources.
 
@@ -29,10 +29,17 @@ if (import.meta.main) {
 - A failed `init()` (a required connection down) logs `Startup failed`,
   runs `onShutdown` and exits **1**. An uncaught exception or unhandled
   rejection also exits 1. Only a signal with every handler finished exits 0.
-- On SIGTERM / SIGINT, boot stops accepting connections, lets in-flight
-  requests finish (up to `drainTimeoutMs`, default two thirds of
-  `timeoutMs`), then calls `onShutdown(signal, { error? })`. Past
-  `timeoutMs` the process exits 1.
+- On SIGTERM / SIGINT, readiness answers 503 at once; after
+  `preStopDelayMs` boot stops accepting connections, lets in-flight
+  requests finish (up to `drainTimeoutMs`, default half of
+  `timeoutMs - preStopDelayMs`), then calls `onShutdown(signal, { error? })`
+  with the rest. Past `timeoutMs` the process exits 1. `boot` throws when
+  `preStopDelayMs + drainTimeoutMs >= timeoutMs`, or a value is not 0 to
+  2^31 - 1 ms.
+- A second SIGINT / SIGTERM, 1 s or more after the first, exits 1 at once.
+- `isShuttingDown()` (from `@rniverse/shared` or `@rniverse/shared/elysia`)
+  is true from the moment the shutdown starts: check it before starting work
+  (a retry job, a consumer) that would outlive it.
 - `registerShutdown` can be called more than once: every handler runs, in
   order, in one shutdown.
 
@@ -50,7 +57,12 @@ if (import.meta.main) {
   `maxTokenAge` (seconds since `iat`, default none), `typ`. `sub` must be a
   non-empty string.
 - `connections().init()` gives each required connection `connectTimeout`
-  ms (default 30 000); `close()` is safe during or after a failed `init()`.
+  ms (default 30 000; new, previously unbounded). A cold database or broker
+  slower than that now fails boot: raise it, or pass `0` to wait forever.
+  `close()` is safe during or after a failed `init()`.
+- A 422 logs where and which rule failed (`{ on, issues: [{ path, type,
+  expected }] }`), never the submitted values or the validator's messages,
+  which quote them.
 
 ## Develop
 

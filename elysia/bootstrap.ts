@@ -6,9 +6,10 @@ import { trace$ } from '@rniverse/utils/request';
 import { toJsonSchema } from '@valibot/to-json-schema';
 import Elysia, { ElysiaCustomStatusResponse } from 'elysia';
 import { type ErrorSpec, httpStatus } from '../lib/error';
-import { summarize } from './failure';
+import { summarize, validationIssues } from './failure';
 import { FAILURE_KEY, logger } from './middlewares/log.middleware';
 import {
+	checkMs,
 	isShuttingDown,
 	registerShutdown,
 	SHUTDOWN_TIMEOUT_MS,
@@ -18,6 +19,7 @@ import {
 } from './shutdown';
 
 export {
+	isShuttingDown,
 	type RegisterShutdownOptions,
 	registerShutdown,
 	type ShutdownHandler,
@@ -146,17 +148,47 @@ export type BootOptions = {
 	timeoutMs?: number;
 	/**
 	 * ms in-flight requests get to finish once the server stops accepting
-	 * connections; the ones still running then are cut. Default two thirds
-	 * of `timeoutMs`, leaving the rest for `onShutdown`.
+	 * connections; the ones still running then are cut. Default half of what
+	 * `preStopDelayMs` leaves of `timeoutMs`, so `onShutdown` gets the other
+	 * half. `preStopDelayMs + drainTimeoutMs` must stay below `timeoutMs`.
 	 */
 	drainTimeoutMs?: number;
 	/**
 	 * On SIGTERM / SIGINT, keep serving this many ms before the server stops
 	 * accepting connections, so a load balancer has time to take this
-	 * instance out of rotation. Default 0. Not applied after an error.
+	 * instance out of rotation (readiness answers 503 from the signal on).
+	 * Default 0. Not applied after an error.
 	 */
 	preStopDelayMs?: number;
 };
+
+/**
+ * The three budgets, checked: each a usable timer delay, and the pre-stop
+ * delay and the drain together leave time for `onShutdown`.
+ */
+function __budget(options: BootOptions) {
+	const timeoutMs = checkMs(
+		'timeoutMs',
+		options.timeoutMs ?? SHUTDOWN_TIMEOUT_MS,
+	);
+	if (timeoutMs === 0) throw new RangeError('timeoutMs must be more than 0');
+	const preStopDelayMs = checkMs('preStopDelayMs', options.preStopDelayMs ?? 0);
+	if (preStopDelayMs >= timeoutMs) {
+		throw new RangeError(
+			`preStopDelayMs (${preStopDelayMs}) must be less than timeoutMs (${timeoutMs})`,
+		);
+	}
+	const drainTimeoutMs = checkMs(
+		'drainTimeoutMs',
+		options.drainTimeoutMs ?? Math.floor((timeoutMs - preStopDelayMs) / 2),
+	);
+	if (preStopDelayMs + drainTimeoutMs >= timeoutMs) {
+		throw new RangeError(
+			`preStopDelayMs + drainTimeoutMs (${preStopDelayMs} + ${drainTimeoutMs}) must be less than timeoutMs (${timeoutMs}), leaving time for onShutdown`,
+		);
+	}
+	return { timeoutMs, preStopDelayMs, drainTimeoutMs };
+}
 
 type Server = ReturnType<typeof listen>;
 
@@ -201,7 +233,8 @@ async function __drain(
  *
  * On shutdown the server stops accepting connections and in-flight requests
  * finish (up to `drainTimeoutMs`) before `onShutdown` runs, so connections
- * close only once nothing uses them. A failed `init()` exits 1.
+ * close only once nothing uses them. A failed `init()` exits 1. Throws at
+ * once when the budgets in `options` don't add up.
  */
 export function boot<App extends { handle: unknown }>(
 	init: () => Promise<App>,
@@ -209,10 +242,7 @@ export function boot<App extends { handle: unknown }>(
 	onShutdown: ShutdownHandler,
 	options: BootOptions = {},
 ): void {
-	const timeoutMs = options.timeoutMs ?? SHUTDOWN_TIMEOUT_MS;
-	const drainTimeoutMs =
-		options.drainTimeoutMs ?? Math.floor((timeoutMs * 2) / 3);
-	const preStopDelayMs = options.preStopDelayMs ?? 0;
+	const { timeoutMs, preStopDelayMs, drainTimeoutMs } = __budget(options);
 	let server: Server | undefined;
 
 	registerShutdown({
@@ -275,13 +305,14 @@ function __classify(
 }
 
 /**
- * What to log for a rejected request: the validation messages when there are
- * some, else a summary (never an AppError's `details`).
+ * What to log for a rejected request: for invalid input, where and which rule
+ * failed, never the input itself (a parse error's cause quotes the body);
+ * else a summary (never an AppError's `details`).
  */
 function __detail(error: unknown, code: unknown): unknown {
-	if (code === 'VALIDATION') {
-		const all = (error as { all?: { message: string }[] }).all;
-		if (all) return all.map((e) => e.message);
+	if (code === 'VALIDATION') return validationIssues(error);
+	if (code === 'PARSE') {
+		return { type: error instanceof Error ? error.name : typeof error, code };
 	}
 	return summarize(error);
 }
