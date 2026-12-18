@@ -1,14 +1,13 @@
-import { t } from '@rniverse/utils';
 import { cxt$req } from '@rniverse/utils/context';
+import { t } from '@rniverse/utils/valibot';
 import Elysia from 'elysia';
-// Validates the Bearer scheme and strips it — `headers.authorization` in a
-// resolve is already the raw token.
-const token = t.pipe(t.string(), t.startsWith('Bearer '), t.transform((v) => v.slice(7)));
+// The header is declared (so it shows in the OpenAPI docs) but not validated
+// here: a missing or malformed token is an auth failure (401 through
+// `errors`), not a 422 validation error. `verifier.bearer` parses the scheme.
+// A loose object: a strict one strips every other header from `headers` on
+// a guarded route (idempotency keys, tracing headers...).
 export const schema$auth = {
-    /** Required. */
-    bearer: t.object({ authorization: token }),
-    /** Optional — absent is fine, but a present value must carry the Bearer scheme. */
-    soft: t.object({ authorization: t.optional(token) }),
+    header: t.looseObject({ authorization: t.optional(t.string()) }),
 };
 /**
  * `soft`: a token is optional; no token or a bad one gives `user: undefined`,
@@ -27,28 +26,32 @@ export function auth(verifier, errors) {
         throw failure === 'missing' ? errors.unauthorized() : errors.invalid();
     };
     const soft = new Elysia({ name: 'auth-guard-soft' })
-        .guard({ as: 'scoped', headers: schema$auth.soft })
+        .guard({ as: 'scoped', headers: schema$auth.header })
         .resolve({ as: 'scoped' }, async ({ headers }) => {
-        const result = await verifier.verify({ token: headers.authorization });
+        const token = verifier.bearer(headers.authorization);
+        const result = await verifier.verify({ token });
         return { user: result.ok ? bind(result.data) : undefined };
     });
     const base = new Elysia({ name: 'auth-guard-base' })
-        .guard({ as: 'scoped', headers: schema$auth.bearer })
+        .guard({ as: 'scoped', headers: schema$auth.header })
         .resolve({ as: 'scoped' }, async ({ headers }) => {
-        const result = await verifier.verify({ token: headers.authorization });
+        const token = verifier.bearer(headers.authorization);
+        const result = await verifier.verify({ token });
         return { user: result.ok ? bind(result.data) : fail(result.error) };
     });
     // Built only when the verifier can do strict checks; a route that uses
-    // `strict` without one is a setup error, caught at startup.
+    // `strict` without one is a setup error, caught at startup. `ctx.user` is
+    // reused only when `base` verified it (the verifier knows its own
+    // payloads); anything else falls back to verifying the token.
     const strict = verifier.strict
         ? new Elysia({ name: 'auth-guard-strict' })
-            .guard({ as: 'scoped', headers: schema$auth.bearer })
+            .guard({ as: 'scoped', headers: schema$auth.header })
             .resolve({ as: 'scoped' }, 
         // ctx.user is set by `base` upstream; its type isn't threaded here
         async (ctx) => {
             const result = await verifier.verify({
                 user: ctx.user,
-                token: ctx.headers?.authorization,
+                token: verifier.bearer(ctx.headers?.authorization),
                 strict: true,
             });
             return {

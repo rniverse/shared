@@ -1,4 +1,4 @@
-import { t } from '@rniverse/utils';
+import { t } from '@rniverse/utils/valibot';
 import Elysia from 'elysia';
 import type { Auth } from '../../lib/auth.js';
 export type AuthErrors = {
@@ -8,13 +8,8 @@ export type AuthErrors = {
     invalid: () => Error;
 };
 export declare const schema$auth: {
-    /** Required. */
-    bearer: t.ObjectSchema<{
-        readonly authorization: t.SchemaWithPipe<readonly [t.StringSchema<undefined>, t.StartsWithAction<string, "Bearer ", undefined>, t.TransformAction<string, string>]>;
-    }, undefined>;
-    /** Optional — absent is fine, but a present value must carry the Bearer scheme. */
-    soft: t.ObjectSchema<{
-        readonly authorization: t.OptionalSchema<t.SchemaWithPipe<readonly [t.StringSchema<undefined>, t.StartsWithAction<string, "Bearer ", undefined>, t.TransformAction<string, string>]>, undefined>;
+    header: t.LooseObjectSchema<{
+        readonly authorization: t.OptionalSchema<t.StringSchema<undefined>, undefined>;
     }, undefined>;
 };
 /**
@@ -48,8 +43,8 @@ export declare function auth<P extends {
         };
         schema: import("elysia").UnwrapRoute<{
             as: "scoped";
-            headers: t.ObjectSchema<{
-                readonly authorization: t.OptionalSchema<t.SchemaWithPipe<readonly [t.StringSchema<undefined>, t.StartsWithAction<string, "Bearer ", undefined>, t.TransformAction<string, string>]>, undefined>;
+            headers: t.LooseObjectSchema<{
+                readonly authorization: t.OptionalSchema<t.StringSchema<undefined>, undefined>;
             }, undefined>;
         }, {}, "">;
         standaloneSchema: {};
@@ -85,8 +80,8 @@ export declare function auth<P extends {
         };
         schema: import("elysia").UnwrapRoute<{
             as: "scoped";
-            headers: t.ObjectSchema<{
-                readonly authorization: t.SchemaWithPipe<readonly [t.StringSchema<undefined>, t.StartsWithAction<string, "Bearer ", undefined>, t.TransformAction<string, string>]>;
+            headers: t.LooseObjectSchema<{
+                readonly authorization: t.OptionalSchema<t.StringSchema<undefined>, undefined>;
             }, undefined>;
         }, {}, "">;
         standaloneSchema: {};
@@ -122,8 +117,8 @@ export declare function auth<P extends {
         };
         schema: import("elysia").UnwrapRoute<{
             as: "scoped";
-            headers: t.ObjectSchema<{
-                readonly authorization: t.SchemaWithPipe<readonly [t.StringSchema<undefined>, t.StartsWithAction<string, "Bearer ", undefined>, t.TransformAction<string, string>]>;
+            headers: t.LooseObjectSchema<{
+                readonly authorization: t.OptionalSchema<t.StringSchema<undefined>, undefined>;
             }, undefined>;
         }, {}, "">;
         standaloneSchema: {};

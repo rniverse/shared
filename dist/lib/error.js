@@ -1,4 +1,4 @@
-import { sync$seq } from '@rniverse/utils';
+import { sync$seq } from '@rniverse/utils/seq';
 export function createErrorEnum(list) {
     const messages = Object.fromEntries(list.map(([k, msg]) => [k, msg]));
     const status = Object.fromEntries(list.map(([k, , s]) => [k, s]));
@@ -27,11 +27,20 @@ export function createErrorEnum(list) {
             this.key = errorKey;
             this.code = codes[errorKey];
             this.status_code =
-                details?.status_code ?? status[errorKey] ?? 400;
+                httpStatus(details?.status_code) ?? httpStatus(status[errorKey]) ?? 400;
             this.details = details;
         }
     }
     return { key, messages, codes, status, spec, AppError };
+}
+/** `value` when it is an HTTP status a response can carry (an integer 100-599). */
+export function httpStatus(value) {
+    return typeof value === 'number' &&
+        Number.isInteger(value) &&
+        value >= 100 &&
+        value <= 599
+        ? value
+        : undefined;
 }
 export function reasonOf(error) {
     return error instanceof Error ? error.message : String(error);

@@ -1,6 +1,7 @@
-import { log } from '@rniverse/utils';
 import { lazy } from '@rniverse/utils/lazy';
+import { log } from '@rniverse/utils/logger';
 import { timeout } from '@rniverse/utils/resilience';
+import { isShuttingDown } from './lifecycle.js';
 export const HEALTH_DEFAULTS = { ttl: 30_000, wait: 1_000 };
 // `name: message` only — never a stack. The message can still carry a host
 // (e.g. `ECONNREFUSED 127.0.0.1:5432`), which is why `details` belongs behind
@@ -90,8 +91,9 @@ function toCheck(entry, settled) {
     };
 }
 // 503: a required entry failed, or the registry isn't ready (still starting,
-// or shutting down). 504: nothing required failed, but a required entry has
-// no result yet. 200 otherwise — `warn` is still serving.
+// failed, closed, or the process is shutting down). 504: nothing required
+// failed, but a required entry has no result yet. 200 otherwise — `warn` is
+// still serving.
 function codeOf(checks, phase) {
     const required = checks.filter((c) => c.required);
     if (phase !== 'ready')
@@ -111,12 +113,19 @@ export function createHealth(config) {
     const ttl = config.options?.ttl ?? HEALTH_DEFAULTS.ttl;
     const wait = config.options?.wait ?? HEALTH_DEFAULTS.wait;
     const entries = config.probes.map((probe) => createEntry(probe, ttl));
+    // Not ready from the moment the process starts shutting down, before the
+    // registry itself closes: during a pre-stop delay and the drain, a load
+    // balancer must already take this instance out of rotation.
+    const phaseNow = () => {
+        const phase = config.phase();
+        return phase === 'ready' && isShuttingDown() ? 'closing' : phase;
+    };
     // All covered entries are read (and refreshed) in parallel.
     const run = async (covered) => {
         const settled = await Promise.all(covered.map((e) => e.read(wait)));
         const checks = Object.fromEntries(covered.map((e, i) => [e.probe.name, toCheck(e, settled[i])]));
         const list = Object.values(checks);
-        const code = codeOf(list, config.phase());
+        const code = codeOf(list, phaseNow());
         return { code, status: statusOf(list, code), checks };
     };
     return {
@@ -124,9 +133,10 @@ export function createHealth(config) {
         live() {
             return { code: 200, body: { status: 'pass' } };
         },
-        /** `init()` has finished. */
+        /** `init()` has finished, and nothing failed or closed since. */
         startup() {
-            const started = config.phase() !== 'starting';
+            const phase = config.phase();
+            const started = phase === 'ready' || phase === 'closing';
             return {
                 code: started ? 200 : 503,
                 body: { status: started ? 'pass' : 'fail' },

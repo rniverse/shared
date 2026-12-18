@@ -1,5 +1,6 @@
-import { log } from '@rniverse/utils';
+import { log } from '@rniverse/utils/logger';
 import { http, } from '@rniverse/utils/request';
+import { timeout as withTimeout } from '@rniverse/utils/resilience';
 import { createHealth, } from './health.js';
 // Generalizes the connection-lifecycle state machine (status + init/close),
 // the per-service HTTP client map, and their health checks — all were
@@ -26,15 +27,16 @@ export const CONNECTION_STATUS = {
     CLOSED: 'closed',
 };
 const HTTP_HEALTH_DEFAULTS = { attempts: 1, timeout: 5_000 };
-function phaseOf(state) {
-    if (state === CONNECTION_STATUS.READY)
-        return 'ready';
-    if (state === CONNECTION_STATUS.IDLE ||
-        state === CONNECTION_STATUS.INITIALIZING) {
-        return 'starting';
-    }
-    return 'closing';
-}
+/** ms a required connection gets to connect at `init()`. */
+const CONNECT_TIMEOUT_MS = 30_000;
+const PHASES = {
+    idle: 'starting',
+    initializing: 'starting',
+    ready: 'ready',
+    closing: 'closing',
+    error: 'failed',
+    closed: 'closed',
+};
 export function createRegistry(config) {
     const configurations = config.connections ?? [];
     const names = new Set();
@@ -77,22 +79,70 @@ export function createRegistry(config) {
         name: config.name,
         version: config.version,
         probes,
-        phase: () => phaseOf(state),
+        phase: () => PHASES[state],
         options: config.health,
     });
+    const connectTimeout = config.connectTimeout ?? CONNECT_TIMEOUT_MS;
+    // Set by `close()`, and by a failed `init()`: from then on a connection
+    // that finishes connecting is closed again instead of kept.
+    let abandoned = false;
+    let initRun;
+    let closeRun;
+    /** Connect one; a connect that lands after `abandoned` is closed again. */
+    const open = async (c) => {
+        const connecting = c.connector.connect();
+        try {
+            await (connectTimeout > 0
+                ? withTimeout(() => connecting, connectTimeout)
+                : connecting);
+        }
+        catch (err) {
+            // A connect we gave up on may still land later: close it then.
+            connecting.then(async () => {
+                if (abandoned)
+                    await c.connector.close();
+            }, () => { });
+            throw err;
+        }
+        if (abandoned)
+            await c.connector.close();
+    };
+    /** Close each of `list`, every one even when another fails. */
+    const closeAll = async (list) => {
+        const results = await Promise.allSettled(list.map((c) => c.connector.close()));
+        return results.flatMap((result, i) => result.status === 'rejected'
+            ? [{ name: list[i]?.name, reason: result.reason }]
+            : []);
+    };
     const connect = async () => {
         const required = configurations.filter((c) => c.required);
         const optional = configurations.filter((c) => !c.required);
-        await Promise.all(required.map((c) => c.connector.connect())).catch((err) => {
+        // A library never exits the process: the failure is thrown, and the
+        // caller (`boot`'s shutdown path) decides to exit after logs flush.
+        try {
+            await Promise.all(required.map(open));
+        }
+        catch (err) {
+            if (abandoned)
+                throw err; // close() ran meanwhile and owns the state
             log.error(err, 'Error initializing required connections');
             state = CONNECTION_STATUS.ERROR;
-            process.exit(1);
-        });
+            // Don't leave the ones that did connect open: close them now, and
+            // any still connecting when they land.
+            abandoned = true;
+            const failed = await closeAll(required);
+            if (failed.length)
+                log.error(failed, 'Error closing connections');
+            throw err;
+        }
+        if (abandoned) {
+            throw new Error('registry: close() was called during init()');
+        }
         // Best-effort — an optional connector unreachable at startup doesn't
         // take the process down, only its own health entry reports it.
         // Not awaited: an optional connection never holds up boot.
         for (const c of optional) {
-            c.connector.connect().catch((err) => {
+            open(c).catch((err) => {
                 log.warn(err, `Optional connection '${c.name}' unavailable at startup`);
             });
         }
@@ -100,28 +150,46 @@ export function createRegistry(config) {
     /**
      * Required connections awaited, optional ones started in the background,
      * then one non-fatal health check of everything so the cache is filled
-     * before the first request.
+     * before the first request. Concurrent calls share one run; a failed run
+     * can't be retried (close() and build a new registry), nor can init()
+     * follow close().
      */
-    const init = async () => {
-        state = CONNECTION_STATUS.INITIALIZING;
-        await connect();
-        // READY first so the report reflects the checks, not the boot phase.
-        // The server isn't listening yet, so nothing reads it in between.
-        state = CONNECTION_STATUS.READY;
-        const { body } = await health.details();
-        const level = body.status === 'pass' ? 'info' : 'warn';
-        log[level](body.checks, `Health at startup: ${body.status}`);
+    const init = () => {
+        if (closeRun && !initRun) {
+            return Promise.reject(new Error('registry: init() after close()'));
+        }
+        initRun ??= (async () => {
+            state = CONNECTION_STATUS.INITIALIZING;
+            await connect();
+            // READY first so the report reflects the checks, not the boot phase.
+            // The server isn't listening yet, so nothing reads it in between.
+            state = CONNECTION_STATUS.READY;
+            const { body } = await health.details();
+            const level = body.status === 'pass' ? 'info' : 'warn';
+            log[level](body.checks, `Health at startup: ${body.status}`);
+        })();
+        return initRun;
     };
-    const close = async () => {
-        // Readiness answers 503 from here on, so a load balancer stops routing
-        // before the connections go.
-        state = CONNECTION_STATUS.CLOSING;
-        await Promise.all(configurations.map((c) => c.connector.close())).catch((err) => {
-            log.error(err, 'Error closing connections');
-            state = CONNECTION_STATUS.ERROR;
-            process.exit(1);
-        });
-        state = CONNECTION_STATUS.CLOSED;
+    /**
+     * Every connection closed, also while `init()` is still connecting (the
+     * late ones are closed as they land). Safe after a failed `init()`;
+     * concurrent calls share one run.
+     */
+    const close = () => {
+        closeRun ??= (async () => {
+            abandoned = true;
+            // Readiness answers 503 from here on, so a load balancer stops
+            // routing before the connections go.
+            state = CONNECTION_STATUS.CLOSING;
+            const failed = await closeAll(configurations);
+            if (failed.length) {
+                log.error(failed, 'Error closing connections');
+                state = CONNECTION_STATUS.ERROR;
+                throw new AggregateError(failed.map((f) => f.reason), `Failed to close: ${failed.map((f) => f.name).join(', ')}`);
+            }
+            state = CONNECTION_STATUS.CLOSED;
+        })();
+        return closeRun;
     };
     return {
         connections: () => ({ init, close, status: () => state }),

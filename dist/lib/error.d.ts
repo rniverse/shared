@@ -33,5 +33,7 @@ export declare function createErrorEnum<const L extends readonly ErrorEntry[]>(l
         stackTraceLimit: number;
     };
 };
+/** `value` when it is an HTTP status a response can carry (an integer 100-599). */
+export declare function httpStatus(value: unknown): number | undefined;
 export declare function reasonOf(error: unknown): string;
 //# sourceMappingURL=error.d.ts.map

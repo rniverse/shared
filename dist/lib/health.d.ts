@@ -34,8 +34,11 @@ export type HealthResponse<B = unknown> = {
     code: number;
     body: B;
 };
-/** Where the owning registry is in its life. */
-export type Phase = 'starting' | 'ready' | 'closing';
+/**
+ * Where the owning registry is in its life. `failed`: `init()` (or `close()`)
+ * failed. `closed`: `close()` finished.
+ */
+export type Phase = 'starting' | 'ready' | 'closing' | 'failed' | 'closed';
 export type HealthOptions = {
     /** ms a settled result stays fresh. Default 30_000. */
     ttl?: number;
@@ -57,7 +60,7 @@ export declare function createHealth(config: {
     live(): HealthResponse<{
         status: Status;
     }>;
-    /** `init()` has finished. */
+    /** `init()` has finished, and nothing failed or closed since. */
     startup(): HealthResponse<{
         status: Status;
     }>;

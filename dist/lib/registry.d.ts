@@ -49,6 +49,11 @@ export declare function createRegistry(config: {
     connections?: ConnectionConfiguration[];
     http?: HttpConfiguration[];
     health?: RegistryHealthOptions;
+    /**
+     * ms each required connection gets to connect at `init()` before init
+     * fails. Default 30_000; `0` waits forever.
+     */
+    connectTimeout?: number;
 }): {
     connections: () => {
         init: () => Promise<void>;
@@ -56,13 +61,13 @@ export declare function createRegistry(config: {
         status: () => ConnectionStatus;
     };
     http: () => Map<string, {
-        send: (method: string, path: string, options?: import("@rniverse/utils").RequestConfig) => Promise<Response>;
-        health: (options?: import("@rniverse/utils").RequestConfig) => Promise<Result<unknown>>;
-        get: <T = unknown>(path: string, options?: import("@rniverse/utils").RequestConfig) => Promise<T>;
-        post: <T = unknown>(path: string, options?: import("@rniverse/utils").RequestConfig) => Promise<T>;
-        put: <T = unknown>(path: string, options?: import("@rniverse/utils").RequestConfig) => Promise<T>;
-        patch: <T = unknown>(path: string, options?: import("@rniverse/utils").RequestConfig) => Promise<T>;
-        delete: <T = unknown>(path: string, options?: import("@rniverse/utils").RequestConfig) => Promise<T>;
+        send: (method: string, path: string, options?: import("@rniverse/utils/request").RequestConfig) => Promise<Response>;
+        health: (options?: import("@rniverse/utils/request").RequestConfig) => Promise<Result<unknown>>;
+        get: <T = unknown>(path: string, options?: import("@rniverse/utils/request").RequestConfig) => Promise<T>;
+        post: <T = unknown>(path: string, options?: import("@rniverse/utils/request").RequestConfig) => Promise<T>;
+        put: <T = unknown>(path: string, options?: import("@rniverse/utils/request").RequestConfig) => Promise<T>;
+        patch: <T = unknown>(path: string, options?: import("@rniverse/utils/request").RequestConfig) => Promise<T>;
+        delete: <T = unknown>(path: string, options?: import("@rniverse/utils/request").RequestConfig) => Promise<T>;
     }>;
     health: {
         live(): import("./health.js").HealthResponse<{
