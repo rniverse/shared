@@ -74,6 +74,14 @@ describe('createErrorEnum', () => {
 			expect(err.details).toEqual({ status_code: 410 });
 		});
 
+		test('a details.status_code that is no HTTP status is ignored', () => {
+			const enums = createErrorEnum(LIST);
+			for (const bad of ['abc', 42, 700, 404.5, Number.NaN]) {
+				const err = new enums.AppError('NOT_FOUND', { status_code: bad });
+				expect(err.status_code).toBe(404);
+			}
+		});
+
 		test('two AppError classes from different createErrorEnum() calls are distinct', () => {
 			const first = createErrorEnum(LIST);
 			const second = createErrorEnum(LIST);

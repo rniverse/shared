@@ -1,4 +1,4 @@
-import { describe, expect, test } from 'bun:test';
+import { afterEach, describe, expect, test } from 'bun:test';
 import { createApp } from '@elysia/bootstrap';
 import { createErrorEnum } from '@lib/error';
 import Elysia, { t } from 'elysia';
@@ -101,6 +101,18 @@ describe('createApp', () => {
 		);
 	});
 
+	test('a malformed JSON body is VALIDATION_FAILED, not a 500', async () => {
+		const app = createApp({ api: buildApi(), errors });
+		const response = await app.handle(
+			new Request('http://localhost/validated', {
+				method: 'POST',
+				headers: { 'content-type': 'application/json' },
+				body: '{not json',
+			}),
+		);
+		expect(response.status).toBe(errors.VALIDATION_FAILED.status);
+	});
+
 	test('a request body validation failure is mapped to VALIDATION_FAILED', async () => {
 		const app = createApp({ api: buildApi(), errors });
 		const response = await app.handle(
@@ -133,5 +145,56 @@ describe('createApp', () => {
 		const body = JSON.stringify(spec);
 		expect(body).toContain('/validated-valibot');
 		expect(body).toContain('email');
+	});
+
+	test('an AppError whose status_code was set to garbage is a 500, never a 2xx', async () => {
+		const broken = new enums.AppError('CUSTOM_ERROR');
+		broken.status_code = 200.5;
+		const app = createApp({
+			api: new Elysia().get('/x', () => {
+				throw broken;
+			}),
+			errors,
+		});
+		const res = await app.handle(new Request('http://localhost/x'));
+		expect(res.status).toBe(500);
+	});
+});
+
+describe('createApp — /openapi', () => {
+	const env = { ...process.env };
+	afterEach(() => {
+		process.env.NODE_ENV = env.NODE_ENV;
+		if (env.OPENAPI_ENABLED === undefined) delete process.env.OPENAPI_ENABLED;
+		else process.env.OPENAPI_ENABLED = env.OPENAPI_ENABLED;
+	});
+	const docs = async (options: { openapi?: boolean } = {}) =>
+		(
+			await createApp({ api: buildApi(), errors, ...options }).handle(
+				new Request('http://localhost/openapi/json'),
+			)
+		).status;
+
+	test('off by default in production', async () => {
+		process.env.NODE_ENV = 'production';
+		delete process.env.OPENAPI_ENABLED;
+		expect(await docs()).toBe(404);
+	});
+
+	test('in production, OPENAPI_ENABLED=true or the option turns it on', async () => {
+		process.env.NODE_ENV = 'production';
+		process.env.OPENAPI_ENABLED = 'true';
+		expect(await docs()).toBe(200);
+		delete process.env.OPENAPI_ENABLED;
+		expect(await docs({ openapi: true })).toBe(200);
+	});
+
+	test('outside production it is on, unless turned off', async () => {
+		process.env.NODE_ENV = 'test';
+		delete process.env.OPENAPI_ENABLED;
+		expect(await docs()).toBe(200);
+		expect(await docs({ openapi: false })).toBe(404);
+		process.env.OPENAPI_ENABLED = 'false';
+		expect(await docs()).toBe(404);
 	});
 });

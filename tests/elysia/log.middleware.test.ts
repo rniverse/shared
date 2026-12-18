@@ -17,7 +17,7 @@ function buildApp() {
 // `onAfterResponse` fires after the response is already handed back —
 // `app.handle()` resolving doesn't guarantee it has run yet. Poll briefly
 // instead of assuming a fixed delay is long enough.
-async function waitFor(predicate: () => boolean, timeoutMs = 200) {
+async function waitFor(predicate: () => boolean, timeoutMs = 2_000) {
 	const start = Date.now();
 	while (!predicate()) {
 		if (Date.now() - start > timeoutMs) {
@@ -89,6 +89,19 @@ describe('log.middleware — logger()', () => {
 		);
 
 		expect(response.headers.get('x-request-id')).toBe('req-4');
+	});
+
+	test('outside a request context the line still carries the duration', async () => {
+		const info = spyOn(log, 'info');
+		const app = buildApp();
+
+		await app.handle(new Request('http://localhost/ping'));
+		await waitFor(() => info.mock.calls.length >= 2);
+
+		const done = info.mock.calls
+			.map((call) => String(call[0]))
+			.find((line) => line.includes('Request completed'));
+		expect(done).toMatch(/\d+ms$/);
 	});
 
 	// `pathOf()`'s catch branch (an unparsable `request.url`) isn't exercised

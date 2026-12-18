@@ -1,5 +1,6 @@
 import { describe, expect, test } from 'bun:test';
 import { createHealth, type Phase, type Probe } from '@lib/health';
+import { __markShuttingDown, isShuttingDown } from '@lib/lifecycle';
 import type { Result } from '@rniverse/utils/result';
 
 const tick = (ms = 0) => new Promise((resolve) => setTimeout(resolve, ms));
@@ -108,6 +109,24 @@ describe('health — signals', () => {
 		expect((await health.ready()).code).toBe(503);
 		setPhase('closing');
 		expect((await health.ready()).code).toBe(503);
+	});
+
+	test('ready is 503 once the process starts shutting down, before the registry closes', async () => {
+		const { health } = setup([probe('db')]);
+		expect((await health.ready()).code).toBe(200);
+		try {
+			__markShuttingDown(true);
+			expect(isShuttingDown()).toBe(true);
+			expect(await health.ready()).toEqual({
+				code: 503,
+				body: { status: 'fail' },
+			});
+			expect((await health.details()).code).toBe(503);
+			// Still started: only readiness takes the instance out of rotation.
+			expect(health.startup().code).toBe(200);
+		} finally {
+			__markShuttingDown(false);
+		}
 	});
 
 	test('details covers everything; an optional failure is warn with 200', async () => {
